@@ -1,4 +1,4 @@
-# misc大手子 v1.1.0
+# misc大手子 v1.2.1
 
 [English](README.md) · **中文**
 
@@ -21,8 +21,11 @@
 | L1 容器结构 | IEND/EOI 后附加、声明量撒谎、chunk/段重复、BMP 调色板夹缝 | 逐块/逐段解析，`declared vs actual` 对账 |
 | L2 压缩流 | 双 zlib、`unused_data`、垫层、多 IDAT | 全文件扫流签名 + 精确 `consumed` 解压 |
 | L3 元数据 | EXIF XP 字段、APP13 第二块 EXIF、缩略图、tEXt/iTXt/XMP、COM | 全段解析，不只读第一块 |
-| L4 像素 | RGB/通道/位/顺序/打包/白底子集 LSB | 多维扫描 + 打分排序 + 位平面查看器 |
-| L5 视觉 | 图里文字、代码雨、符号密码 | 位平面/产物预览，人工兜底 |
+| L4 像素 | RGB/通道/位/顺序/打包/白底子集 LSB | 自动扫描与打分，手选通道位平面、预览与导出 |
+| L5 视觉 | 图里文字、透明像素中的颜色、双声道音频图形 | 位平面、RGB 预览与 WAV XY 示波器 |
+| 工具箱 | 古典密码、字节 XOR、AES、OpenSSL enc PBKDF2 | 本机加解密、字母统计，支持 Hex、Base64 和文件 |
+| 分支 | 原图、内嵌文件、解压产物 | 下载并分析，点击分支节点切换完整结果 |
+| 字节 | 文件结构、未知区间、内嵌格式 | Hex 查看、偏移跳转、ASCII/Hex 搜索、手动切片 |
 
 贯穿全部层的硬判据：**声明的量 ≠ 实际的量**。
 
@@ -115,12 +118,18 @@
 - 双图对比：任意两张同尺寸图 XOR / 绝对差 / 差值，显示变化像素与最大差，可下载 PNG；批量时能跨文件选图
 - 位平面查看器：缩放（按钮 / Ctrl+滚轮）、拖拽平移、适应 / 1:1、像素坐标与通道值读数
 - LSB 提取参数面：通道序含 AGBR/ARGB/ABGR 等 A 打头的四位序，支持 bit1+bit2 多位组合，行序/列序 × MSB/LSB 打包
-- **分析跑在 Web Worker 里**：大文件不冻界面，随时可取消；Worker 建不起来会自动退回主线程
+- 位平面查看器的「选择组合」可为 R/G/B/A 分别选位。同一通道按 bit 7 到 bit 0 读取选中的位，预览只显示前 2 KiB。可导出文本、二进制，或把提取结果送入分析分支。勾选「RGB（忽略透明度）」可查看透明像素的颜色。
+- 产物卡可「直接分析」或「下载并分析」。在节点编辑器展开「分析分支」，点击任意节点即可打开对应结果。分支保存在当前页面会话，单个分支输入上限 32 MiB，最多 16 个派生节点、8 层。
+- 从分析摘要打开 Hex 查看器，或点当前文件发现里的偏移直接跳转。偏移支持十进制和 `0x`，选区终点不含在内。可以搜索 ASCII/Hex、下载选区或把选区送入分析分支。全文搜索上限 64 MiB，更大的文件可先切出一段再搜。
+- **分析跑在 Web Worker 里**：大文件不冻界面，随时可取消；Worker 建不起来会自动退回主线程。手选 LSB、密码工具、Hex 搜索、字母统计、频谱、分支和图片导出也走同一套回退。
 
 **编码工具 / 编码侦探 / 条码 / 画字 / 频域**
 - 编码工具页（纯本机，不需要 companion）：Base16/32/36/45/58/58Check/62/64/64URL/85/85(IPv6)/Z85/91/92/100、二/八/十进制字节、URL、HTML、Quoted-Printable、Unicode 转义、UUencode、ROT13/47、Atbash、摩斯、培根、A1Z26，全部可编可解；Base 系列按编号排序，默认选中 Base64 解码
+- 「加密 / 解密」支持凯撒、维吉尼亚、仿射、折返栅栏、字节 XOR 和 AES-GCM/CBC/CTR。字节算法可读取 UTF-8、Hex、Base64 和本机文件，加密与解密均可下载完整结果。AES 使用浏览器内置 Web Crypto，密钥、IV、计数器和 AAD 用 Hex。GCM 的认证标签在密文末尾，CBC 使用 PKCS#7 填充。
+- GCM 解密可另填独立 Tag。加密后可复制 Tag，并选择下载分离后的密文。CBC/CTR 的「OpenSSL enc 口令」支持 PBKDF2、可配置摘要与迭代次数，以及 `Salted__` 封装或手填独立盐。
+- 古典密码另含列置换、Playfair（I/J 合并）、希尔（2×2 矩阵）。字母统计可复制英文字母计数、频率和重合指数。
 - 自定义 Base 表：任意 2–94 字符字母表；2/4/8/16/32/64 字符走位流，其它长度走大整数
-- 编码爆破：全部解码器 + ROT1–25/Atbash + 6 张常见换表 + 两层组合 + 三层自动链，按可读性与 flag 命中排序
+- 编码爆破：全部解码器 + ROT1–25/Atbash + 6 张常见换表 + 两层组合 + 三层自动链，按可读性与 flag 命中排序。Worker 执行，每次最多 16 Ki 字符。
 - 自动解码链：最多 3 层；`rot13` / `rot47` / `atbash` 作为显式变换不进自动链
 - **解出来不是文本而是文件时**（base64 的 PNG、hex 的 ZIP…）切成产物并继续递归
 - 一维条码：EAN-13 / EAN-8 / Code128 / Code39，横向与竖向扫描线，靠校验位 / mod-103 / 起止星号压误报
@@ -137,6 +146,7 @@
 
 **相邻载体**
 - WAV：PCM 8/16/24/32-bit、逐采样/逐字节 LSB、波形、频谱（FFT 512/1024/2048）、Morse、LIST INFO/尾挂/多 data
+- 双声道 WAV 的 XY 示波器以左声道为 X、右声道为 Y，可选择起点、时间窗、增益并导出 PNG。
 - MP3：ID3v2.2/2.3/2.4 文本帧、APIC、ID3v1、帧表/Xing/LAME、帧头比特信道；波形与频谱由浏览器解码 PCM 后生成
 - PCAP/PCAPNG：四种 magic、SHB/IDB/EPB/SPB、Ethernet/raw-IP/SLL/NULL、IPv4/IPv6、TCP 乱序重组、UDP、DNS、HTTP、**HTTP 对象提取**（Content-Length / chunked / multipart）、USB HID 键盘流量、ICMP/ICMPv6、TTL 异常、尾挂
 
@@ -216,10 +226,10 @@ python build.py
 # 发布版：不内联壁纸（仓库里的成品就是这个）
 python build.py --no-bg
 
-# 回归测试（单元向量 + 130 个 fixture + 真实样本 + fuzz + 修复 + 音频/pcap/条码 + 对比/报告/递归树）
+# 回归测试（单元向量 + 132 个 fixture + 真实样本 + fuzz + 修复 + 音频/pcap/条码 + 对比/报告/递归树）
 node tests/run.js
 
-# 浏览器自检（当前 150 项）
+# 浏览器自检（file://）
 msedge --headless=new --dump-dom "file:///.../misc-dashouzi.html?selftest=1"
 
 # 浏览器冒烟（需要 Edge；验证自检、上传、位平面缩放、批量、双图对比、零尺寸、50 文件上限、Worker）
@@ -281,7 +291,11 @@ companion.py        可选的本地工具桥（stdlib，仅回环）
 
 ## 版本
 
-v1.1.0（2026-11-19）— 编码工具箱独立页（CyberChef 式双向编解码、冷门 Base 16/36/45/58Check/85(IPv6)/Z85/92/100、自定义 Base 字母表、编码爆破与多层自动链）；新格式 PSD/SQLite 行/Git 对象与 packfile（OFS+REF delta）/FLAC/ISO9660/MP4/Java class/PCX/TIFF 像素/PDF LZW；7Z LZMA/LZMA2 成员解压（Delta/x86 BCJ、压缩头）；XZ·LZMA2（多块、连接流、Delta、x86 BCJ、CRC32/CRC64/SHA-256、尾部附加）；Mach-O（大小端、fat_arch_64、段/节、overlay）；Unicode Tag/变体选择符隐写。Node 回归 516 项（130 fixture）、浏览器自检 150 项、CDP 冒烟全绿。
+v1.2.1（2026-11-29）— v1.2 补充。增加 GCM 独立 Tag、OpenSSL enc PBKDF2 口令模式、列置换、Playfair、希尔和字母统计；可跳偏移、搜索和切片的 Hex 查看器接入分析分支；频谱和编码爆破迁入 Worker，LSB 复用像素缓冲；Worker 不可用时新工具回退主线程，Hex 续搜不再重复命中唯一匹配，古典密码标注非字母处理方式。Node 回归 553 项，浏览器自检 157 项，Edge CDP 冒烟通过。
+
+v1.2.0（2026-11-29）— 位平面查看器增加 R/G/B/A 手选组合、预览和导出，产物可下载并直接分析，节点编辑器可在原文件与各分析分支间切换。工具箱增加古典密码、字节 XOR 与 AES-GCM/CBC/CTR，补齐透明像素 RGB 预览与双声道 WAV XY 示波器。Node 回归 541 项，浏览器自检 155 项，Edge CDP 冒烟通过。
+
+v1.1.0（2026-11-19）— 编码工具箱独立页（CyberChef 式双向编解码、冷门 Base 16/36/45/58Check/85(IPv6)/Z85/92/100、自定义 Base 字母表、编码爆破与多层自动链）；新格式 PSD/SQLite 行/Git 对象与 packfile（OFS+REF delta）/FLAC/ISO9660/MP4/Java class/PCX/TIFF 像素/PDF LZW；7Z LZMA/LZMA2 成员解压（Delta/x86 BCJ、压缩头）；XZ·LZMA2（多块、连接流、Delta、x86 BCJ、CRC32/CRC64/SHA-256、尾部附加）；Mach-O（大小端、fat_arch_64、段/节、overlay）；Unicode Tag/变体选择符隐写。Node 回归 522 项（132 fixture）、浏览器自检 150 项、CDP 冒烟全绿。
 v1.0.0（2026-11-10）— 首个正式版，功能冻结。相比 v0.17.0 没有功能变化：去掉 ATRI 壁纸（发布版不内联第三方图片）、补 LICENSE、整理文档。Node 回归 296 项、浏览器自检 96 项、CDP 冒烟全绿。
 v0.17.0（2026-11-10）— 分析搬进 Web Worker（大文件不再冻住界面，可随时取消，建不起来自动退回主线程）；批量分析同样走 Worker；批量导出认报告模板；批量失败原因直接列出来；复制/下载失败会提示；PDF 增量更新改为取最后一份对象。Node 回归 296 项、浏览器自检 96 项、CDP 冒烟（含 Worker 断言）全绿。
 v0.16.0（2026-11-10）— 四维审查（4 镜头初审 + 交叉对抗复核，47 条 → 确认 29）后的修复：两个死循环（7Z kName 长度、ID3 加密帧位置）、大文件后半段的压缩流不再被命中数预算饿死、已知格式解析失败退到通用兜底、PDF ASCII85 的 `<` 被当前缀删掉、音频/图像去重只看前缀、PNG 尺寸炸弹、GIF 帧数上限、WAV 整块复制、ascii/strings 逐字符拼串（50MB 文本 2.3 秒 + 1.6GB → 11 毫秒）。模块清单与版本号收敛到单一真理源并在构建时注入。Node 回归 294 项、浏览器自检 96 项、CDP 冒烟全绿。

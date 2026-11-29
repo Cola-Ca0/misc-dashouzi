@@ -93,6 +93,10 @@
         <span class="cp-note" id="node-note">拖动标题移动节点 · 从右侧圆点拖到左侧圆点连线 · 点输入圆点断开</span>
         <button class="btn mini" id="node-clear">清空</button>
       </div>
+      <details id="branch-panel" class="branch-panel">
+        <summary>分析分支</summary>
+        <div id="branch-graph" class="branch-graph"></div>
+      </details>
       <div class="nodewrap" id="node-wrap">
         <div class="nodeworld" id="node-world">
           <svg class="wires" id="node-wires" xmlns="http://www.w3.org/2000/svg"></svg>
@@ -102,6 +106,11 @@
     </div>
     <div class="aboutpane" id="pane-about" style="display:none"></div>
     <div class="codecpane" id="pane-codec" style="display:none">
+      <div class="codecbar" aria-label="工具箱模式">
+        <button class="mini" id="codec-mode-encoding" type="button" aria-pressed="true">编码工具</button>
+        <button class="mini" id="codec-mode-cipher" type="button" aria-pressed="false">加密 / 解密</button>
+      </div>
+      <div class="codec-mode" id="codec-encoding">
       <div class="codecbar">
         <select id="codec-op"></select>
         <input id="codec-alpha" class="codec-alpha" placeholder="自定义字母表，例如 0123456789abcdef…（换表 Base64 就填 64 个字符）" spellcheck="false" autocomplete="off" style="display:none">
@@ -119,6 +128,55 @@
       </div>
       <div class="codecnote" id="codec-note">全部在本机算，不需要 companion。</div>
       <div class="codec-results" id="codec-results"></div>
+      </div>
+      <form class="codec-mode cipher-panel" id="codec-cipher" hidden>
+        <fieldset class="cipher-options">
+          <label>算法 <select name="algorithm" id="cipher-algorithm">
+            <optgroup label="古典"><option value="caesar">凯撒</option><option value="vigenere">维吉尼亚</option><option value="affine">仿射</option><option value="rail-fence">栅栏（折返）</option><option value="columnar">列置换</option><option value="playfair">Playfair</option><option value="hill">希尔（2×2）</option></optgroup>
+            <optgroup label="字节 / AES"><option value="xor">字节 XOR</option><option>AES-GCM</option><option>AES-CBC</option><option>AES-CTR</option></optgroup>
+          </select></label>
+          <label>操作 <select name="direction" id="cipher-direction"><option value="encrypt">加密</option><option value="decrypt">解密</option></select></label>
+          <label data-cipher-key-source hidden>密钥来源 <select name="keySource" id="cipher-key-source"><option value="raw">原始密钥</option><option value="openssl">OpenSSL enc 口令</option></select></label>
+          <label><span id="cipher-key-label">位移</span> <input name="key" id="cipher-key" type="text" maxlength="4096" autocomplete="off" spellcheck="false" value="3"></label>
+          <label data-cipher-aes hidden>IV / Counter（Hex） <input name="parameter" id="cipher-parameter" autocomplete="off" spellcheck="false" maxlength="128" placeholder="加密可留空并随机生成"></label>
+          <label data-cipher-gcm hidden>AAD（Hex，可空） <input name="aad" autocomplete="off" spellcheck="false" maxlength="24576"></label>
+          <label data-cipher-gcm hidden>认证标签长度 <select name="tagBits"><option selected>128</option><option>120</option><option>112</option><option>104</option><option>96</option><option>64</option><option>32</option></select></label>
+          <label data-cipher-tag-input hidden>独立 Tag（Hex） <input name="tag" id="cipher-tag" autocomplete="off" spellcheck="false" maxlength="128" placeholder="留空时从密文末尾读取"></label>
+          <label data-cipher-ctr hidden>Counter 位数 <input name="counterBits" type="number" value="128" min="1" max="128"></label>
+          <label data-cipher-enc hidden>AES 密钥位数 <select name="encWidth"><option>128</option><option>192</option><option selected>256</option></select></label>
+          <label data-cipher-enc hidden>PBKDF2 摘要 <select name="encHash"><option selected>SHA-256</option><option>SHA-1</option><option>SHA-384</option><option>SHA-512</option></select></label>
+          <label data-cipher-enc hidden>PBKDF2 迭代次数 <input name="iterations" type="number" min="1" max="1000000" value="10000"></label>
+          <label data-cipher-enc hidden>盐长度（字节） <input name="saltBytes" type="number" min="1" max="16" value="8"></label>
+          <label data-cipher-enc hidden>盐（Hex） <input name="salt" maxlength="128" autocomplete="off" spellcheck="false" placeholder="可由 Salted__ 读出或随机生成"></label>
+          <label data-cipher-enc hidden>密文格式 <select name="encEnvelope"><option value="header">Salted__ 封装 / 自动识别</option><option value="raw">原始密文（手填盐）</option></select></label>
+        </fieldset>
+        <p class="codecnote" id="cipher-hint" role="note"></p>
+        <div class="codecbar" id="cipher-formats" hidden>
+          <label>输入 <select name="format" id="cipher-format"><option value="utf8">UTF-8</option><option value="hex">Hex</option><option value="base64">Base64</option><option value="file">本机文件</option></select></label>
+          <label>输出预览 <select id="cipher-output-format"><option value="hex">Hex</option><option value="base64">Base64</option><option value="utf8">UTF-8</option></select></label>
+          <input type="file" id="cipher-file" aria-label="密码工具输入文件" hidden>
+        </div>
+        <div class="codecgrid">
+          <textarea name="text" id="cipher-in" spellcheck="false" aria-label="密码输入" placeholder="输入要处理的内容"></textarea>
+          <textarea id="cipher-out" spellcheck="false" readonly aria-label="密码结果" placeholder="结果"></textarea>
+        </div>
+        <div class="codecbar">
+          <button class="btn mini" id="cipher-run" type="submit">执行</button>
+          <button class="mini" id="cipher-save" type="button" disabled>下载结果</button>
+          <button class="mini" id="cipher-use-parameter" type="button" hidden>用本次 IV / Counter 解密</button>
+          <button class="mini" id="cipher-stats" type="button">字母统计</button>
+        </div>
+        <div class="codecnote" id="cipher-note" role="status"></div>
+        <div class="codecbar" id="cipher-tag-output" hidden>
+          <label>Tag（Hex） <input id="cipher-tag-value" readonly></label>
+          <button class="mini" id="cipher-copy-tag" type="button">复制 Tag</button>
+          <label><input id="cipher-detach" type="checkbox"> 预览与下载分离 Tag</label>
+        </div>
+        <section class="cipher-stats" id="cipher-stats-result" aria-label="字母频率与重合指数" hidden>
+          <button class="mini" id="cipher-stats-copy" type="button">复制统计</button>
+          <pre id="cipher-stats-text"></pre>
+        </section>
+      </form>
     </div>
     <aside class="pv" id="pv">
       <div class="pv-head">

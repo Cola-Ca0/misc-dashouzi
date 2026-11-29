@@ -777,6 +777,29 @@
     return result;
   }
 
+  function analysisCacheSize(result, limit) {
+    const seen = new Set();
+    const pending = [result];
+    let size = 0;
+    while (pending.length) {
+      let value = pending.pop();
+      if (ArrayBuffer.isView(value)) value = value.buffer;
+      if (typeof value === 'string') size += 2 * value.length + 16;
+      else if (value && typeof value === 'object' && !seen.has(value)) {
+        seen.add(value);
+        size += 32;
+        if (value instanceof ArrayBuffer) size += value.byteLength;
+        else for (const key of Object.keys(value)) {
+          size += 16 + 2 * key.length;
+          if (size > limit) return -1;
+          pending.push(value[key]);
+        }
+      }
+      if (size > limit) return -1;
+    }
+    return size;
+  }
+
   // 高置信度 flag 汇总（格式由 MDZ 的全局 flag 格式决定，默认 flag{...}）
   // 自定义格式（#...# 之类）在噪声里容易误中：只认"我们自己解出来的上下文"
   const CUSTOM_FLAG_TRUSTED = new Set(['lsb', 'text_chunk', 'meta_decode', 'chunk_name', 'crc_ascii', 'trailer', 'filename', 'palette_flag', 'zip_entry', 'second_stream', 'independent_idat', 'unused_data']);
@@ -983,5 +1006,5 @@
     return lines.join('\n');
   }
 
-  Object.assign(MDZ, { analyze, flags, buildReport, buildBatchReport, dispatch });
+  Object.assign(MDZ, { analyze, analysisCacheSize, flags, buildReport, buildBatchReport, dispatch });
 })(typeof globalThis !== 'undefined' ? globalThis : this);

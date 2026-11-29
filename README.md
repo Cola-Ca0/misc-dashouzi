@@ -1,4 +1,4 @@
-# misc-dashouzi · misc大手子 v1.1.0
+# misc-dashouzi · misc大手子 v1.2.1
 
 **English** · [中文](README.zh-CN.md)
 
@@ -103,7 +103,7 @@ Security boundaries: loopback only, `X-MDZ-Token` on every request, CORS limited
 ```bash
 python build.py            # inline src/ into the single HTML, regenerate fixtures
 python build.py --no-bg    # release build without the wallpaper image
-node tests/run.js          # 516 checks
+node tests/run.js          # 553 checks
 node tests/cdp-smoke.js    # Edge CDP smoke (needs Edge)
 ```
 

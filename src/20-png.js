@@ -441,6 +441,32 @@
     return concatBytes(parts);
   }
 
+  async function encodeImagePNG(image) {
+    const { width, height, channels } = image;
+    const pixels = width * height;
+    if (!Number.isSafeInteger(pixels) || width < 1 || height < 1 || pixels > 4000000) throw new Error('导出图片超过尺寸上限');
+    const keys = channels.A ? ['R', 'G', 'B', 'A'] : ['R', 'G', 'B'];
+    const planes = keys.map(k => channels[k]);
+    if (!planes.every(p => p && p.length === pixels)) throw new Error('图片通道不完整');
+    const depth = planes.some(p => p instanceof Uint16Array) ? 16 : 8;
+    const stride = 1 + width * keys.length * (depth / 8);
+    const raw = new Uint8Array(stride * height);
+    for (let y = 0; y < height; y++) {
+      let ptr = y * stride + 1;
+      for (let i = y * width; i < (y + 1) * width; i++) {
+        for (const p of planes) {
+          const value = p[i];
+          if (depth === 16) raw[ptr++] = p instanceof Uint16Array ? value >>> 8 : value;
+          raw[ptr++] = value & 255;
+        }
+      }
+    }
+    const stream = new Blob([raw]).stream().pipeThrough(new CompressionStream('deflate'));
+    const data = new Uint8Array(await new Response(stream).arrayBuffer());
+    const ihdr = ihdrBytes(width, height, depth, channels.A ? 6 : 2, 0, 0, 0);
+    return buildPNG([{ type: 'IHDR', data: ihdr }, { type: 'IDAT', data }]);
+  }
+
   function repairPNG(input, opts) {
     const b = toU8(input);
     const parsed = parseChunks(b);
@@ -1033,7 +1059,7 @@
   }
 
   Object.assign(MDZ, {
-    isPNG, parseChunks, parseIHDR, decodePNG, rowBytesOf, unfilter, samplesFromRaw,
+    isPNG, parseChunks, parseIHDR, decodePNG, encodeImagePNG, rowBytesOf, unfilter, samplesFromRaw,
     decodeTextChunk, recoverDims, repairPNG, buildPNG, auditPNG, crcMatchesIHDR, ihdrBytes,
     parseAPNG, decodeAdam7, buildChannels, ADAM7
   });

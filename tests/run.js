@@ -518,6 +518,29 @@ for (const [f, w, h, bd] of [['palette.png', 32, 32, 8], ['gray16.png', 64, 64, 
   }
 }
 
+console.log('\n== 手选 LSB ==');
+{
+  const image = { width: 2, height: 2, channels: { R: Uint8Array.of(1, 0, 1, 0), G: Uint8Array.of(5, 4, 1, 0) } };
+  const options = { channels: [{ key: 'G', bits: [2, 0] }, { key: 'R', bits: [0] }], order: 'row', packing: 'msb' };
+  const read = (params = {}) => M.extractSelectedBits(image, { ...options, ...params }).bytes;
+  check('手选 LSB 按通道次序读取不同位平面', eq(read(), [0xf1]));
+  check('手选 LSB 逐列读取', eq(read({ order: 'col' }), [0xee]));
+  check('手选 LSB 从最低位打包', eq(read({ packing: 'lsb' }), [0x8f]));
+  const high = { width: 8, height: 1, channels: { R: Uint16Array.of(256, 0, 256, 0, 256, 0, 256, 0) } };
+  check('手选 LSB 使用 16 位通道高字节', eq(M.extractSelectedBits(high, { ...options, channels: [{ key: 'Rhi', bits: [0] }] }).bytes, [0xaa]));
+  const many = { width: 3000, height: 1, channels: { R: new Uint8Array(3000).fill(0xa5) } };
+  const sample = M.extractSelectedBits(many, { ...options, channels: [{ key: 'R', bits: [7, 6, 5, 4, 3, 2, 1, 0] }], preview: true });
+  check('手选 LSB 预览限制长度并给出总长', sample.bytes.length === 2048 && sample.totalBytes === 3000 && sample.bytes.every(b => b === 0xa5));
+}
+{
+  const image = { width: 1, height: 1, channels: { R: Uint8Array.of(200), G: Uint8Array.of(50), B: Uint8Array.of(6), A: Uint8Array.of(0) } };
+  check('忽略透明度只改变预览 alpha', eq(M.renderImage(image).data, [200, 50, 6, 0]) && eq(M.renderImage(image, 0, { ignoreAlpha: true }).data, [200, 50, 6, 255]) && image.channels.A[0] === 0);
+  const pcm = { frames: 2, sampleRate: 4, bits: 16, raw: [Uint16Array.of(0, 16384), Uint16Array.of(0, 49152)] };
+  const xy = M.stereoXY(pcm, 0.25, 0.25);
+  check('WAV XY 按时间窗保留左右声道和幅值', !xy.sampled && xy.totalFrames === 1 && eq(xy.points, [0.5, -0.5]));
+  const big = { frames: 100001, sampleRate: 10000, bits: 8, raw: [new Uint8Array(100001), new Uint8Array(100001)] };
+  check('WAV XY 限制绘图点数并拒绝空区间和单声道', M.stereoXY(big, 0, 0).points.length <= 24000 && M.stereoXY(big, 0, 0).sampled && !M.stereoXY(big, 20, 0) && !M.stereoXY({ ...pcm, raw: pcm.raw.slice(0, 1) }, 0, 0));
+}
 console.log('\n== 真实样本 ==');
 const real = [
   ['Z:/laragon/ctf/challenges/school/123/misc/3/3.png', ['第二条 zlib 流', 'flag{LSB_is_so_easy}']],
@@ -1729,5 +1752,103 @@ console.log('\n== 编码工具箱 ==');
   check('编码爆破两层组合（Base64 → QP）', chainHits.some(h => h.text === 'flag{qp_chain}=x' && h.path.length >= 2),
     JSON.stringify(chainHits.slice(0, 5).map(h => [h.path.join('→'), h.text.slice(0, 30)])));
 }
-console.log(`\n结果：${pass} 通过 / ${fail} 失败`);
-if (fail) { console.log('失败项：\n - ' + failures.join('\n - ')); process.exit(1); }
+console.log('\n== LZMA 探针回归 ==');
+{
+  // 0e82023: 截断/畸形数据里的假 LZMA 流声明长度很大，直接全解会烧几秒。
+  // 现在先用 64KB 探针，只有解出的前段像文本/图片/含 flag 才继续全解。
+  const rd = n => fs.readFileSync(path.join(__dirname, 'fixtures', n));
+  const origLz = M.lzmaDecompressAlone;
+  const run = file => {
+    const calls = [];
+    M.lzmaDecompressAlone = (buf, opts) => { calls.push(opts && opts.maxOut); return origLz(buf, opts); };
+    try { return { calls, r: M.analyze(rd(file), file, {}) }; }
+    finally { M.lzmaDecompressAlone = origLz; }
+  };
+  const bin = run('lzma_unknown_binary.bin');
+  check('非文本 LZMA 只做 64KB 探针，不全解', bin.calls.length === 1 && bin.calls[0] === 64 * 1024, JSON.stringify(bin.calls));
+  check('探针拒绝后保留原始流载荷', !bin.r.findings.some(f => /已解压/.test(f.title)) && bin.r.artifacts.some(a => /\.lzma$/.test(a.name)),
+    bin.r.findings.map(f => f.title).join(' | '));
+  const txt = run('lzma_unknown_text.bin');
+  check('文本 LZMA 探针通过后全解', txt.calls.length === 2 && txt.calls[0] === 64 * 1024 && txt.calls[1] > 64 * 1024, JSON.stringify(txt.calls));
+  check('全解后 flag 被收录', M.flags(txt.r).indexOf('flag{lzma_probe_full_decode}') >= 0, M.flags(txt.r).join(','));
+}
+async function checkAsyncFeatures() {
+  console.log('\n== PNG 产物与密码工具 ==');
+  const query = Buffer.from('ABAB');
+  const haystack = Buffer.from('xxABABABx');
+  check('字节搜索支持重叠匹配和范围终点', M.findByteSequence(haystack, query) === 2 && M.findByteSequence(haystack, query, 3) === 4 && M.findByteSequence(haystack, query, 0, 5) === -1);
+  check('字节偏移拒绝负数、尾随字符与不安全整数', M.readByteOffset('0x100') === 256 && M.readByteOffset('256') === 256 && ['-1', '1x', '0xffffffffffffffff'].every(s => M.readByteOffset(s) === null));
+  const img = { width: 1, height: 1, channels: {
+    R: Uint16Array.of(0x1234), G: Uint16Array.of(0x5678), B: Uint16Array.of(0x9abc), A: Uint16Array.of(0)
+  } };
+  const decoded = M.decodePNG(await M.encodeImagePNG(img), {});
+  check('PNG 产物导出保留 16 位像素及透明像素 RGB', !decoded.error && decoded.bitDepth === 16 && Object.keys(img.channels).every(k => decoded.channels[k][0] === img.channels[k][0]));
+  const vectors = [
+    ['caesar', '-29', 'AbZ 中文!', 'XyW 中文!'],
+    ['vigenere', 'LEMON', 'Attack at dawn!', 'Lxfopv ef rnhr!'],
+    ['affine', '5,8', 'AFFINE CIPHER', 'IHHWVC SWFRCP'],
+    ['rail-fence', '3', 'WEAREDISCOVEREDFLEEATONCE', 'WECRLTEERDSOEEFEAOCAIVDEN'],
+    ['columnar', 'ZEB', 'ABCDEFg', 'CFBEADg'],
+    ['hill', '3,3,2,5', 'HELP', 'HIAT']
+  ];
+  for (const [algorithm, key, text, ciphertext] of vectors) {
+    const enc = await M.cipherApply({ algorithm, key, text, direction: 'encrypt' });
+    const dec = await M.cipherApply({ algorithm, key, text: ciphertext, direction: 'decrypt' });
+    check(`${algorithm} 固定向量及往返`, enc.text === ciphertext && dec.text === text);
+  }
+  const playfair = { algorithm: 'playfair', key: 'PLAYFAIR EXAMPLE' };
+  const playfairEncrypted = await M.cipherApply({ ...playfair, direction: 'encrypt', text: 'Hide the gold in the tree stump' });
+  const playfairDecrypted = await M.cipherApply({ ...playfair, direction: 'decrypt', text: 'BMODZBXDNABEKUDMUIXMMOUVIF' });
+  check('Playfair 固定向量保留解密后的填充字母', playfairEncrypted.text === 'BMODZBXDNABEKUDMUIXMMOUVIF' && playfairDecrypted.text === 'HIDETHEGOLDINTHETREXESTUMP');
+  const stats = M.letterStatistics('aAAb中文');
+  check('字母频率和重合指数按英文字母统计', stats.total === 4 && stats.counts[0] === 3 && stats.index === 0.5 && M.letterStatistics('x').index === null);
+  const xor = await M.cipherApply({ algorithm: 'xor', key: 'aa 0f', text: '00ff55', direction: 'encrypt', format: 'hex' });
+  check('XOR 循环密钥固定向量', eq(xor.bytes, [0xaa, 0xf0, 0xff]));
+  const { createCipheriv, pbkdf2Sync } = require('node:crypto');
+  for (const algorithm of M.AES_MODES) {
+    const input = Buffer.from([1, 3, 5, 9, 0, 0, 255, 247]);
+    const rawKey = Buffer.alloc(16, 0xfa);
+    const iv = Buffer.alloc(algorithm === 'AES-GCM' ? 12 : 16, 0x11);
+    const reference = createCipheriv(algorithm.replace('AES-', 'aes-128-').toLowerCase(), rawKey, iv);
+    const aad = Buffer.from('abc');
+    if (algorithm === 'AES-GCM') reference.setAAD(aad);
+    const expected = Buffer.concat([reference.update(input), reference.final(), ...(algorithm === 'AES-GCM' ? [reference.getAuthTag()] : [])]);
+    const params = { algorithm, key: rawKey.toString('hex'), parameter: iv.toString('hex'), aad: aad.toString('hex') };
+    const enc = await M.cipherApply({ ...params, input, direction: 'encrypt' });
+    const dec = await M.cipherApply({ ...params, input: expected, direction: 'decrypt' });
+    check(`${algorithm} 与 Node 原生密码模块对拍`, eq(enc.bytes, expected) && eq(dec.bytes, input));
+    if (algorithm === 'AES-GCM') {
+      const raw = expected.subarray(0, -16);
+      const tag = expected.subarray(-16).toString('hex');
+      const detached = await M.cipherApply({ ...params, input: raw, tag, direction: 'decrypt' });
+      check('AES-GCM 可拆分 Tag，组合模式结果相同', enc.tag === tag && eq(detached.bytes, input));
+      const shortTag = await M.cipherApply({ ...params, input: raw, tag: '00', direction: 'decrypt' }).then(() => false, () => true);
+      check('AES-GCM 拒绝长度不符的独立 Tag', shortTag);
+      expected[0] ^= 1;
+      const rejected = await M.cipherApply({ ...params, input: expected, direction: 'decrypt' }).then(() => false, () => true);
+      check('AES-GCM 拒绝篡改后的密文', rejected);
+    }
+  }
+  for (const [algorithm, hash, saltHex] of [['AES-CBC', 'SHA-512', '1122334455667788'], ['AES-CTR', 'SHA-256', '11223344556677889900aabbccddeeff']]) {
+    const salt = Buffer.from(saltHex, 'hex'), plain = Buffer.from('openssL \x00 payload');
+    const key = ' test pass ', encWidth = 192, iterations = 1000;
+    const derived = pbkdf2Sync(key, salt, iterations, 40, hash.replace('-', '').toLowerCase());
+    const reference = createCipheriv(algorithm.replace('AES-', 'aes-192-').toLowerCase(), derived.subarray(0, 24), derived.subarray(24));
+    const raw = Buffer.concat([reference.update(plain), reference.final()]);
+    const wrapped = Buffer.concat([Buffer.from('Salted__'), salt, raw]);
+    const params = { algorithm, key, keySource: 'openssl', encWidth, saltBytes: salt.length, encHash: hash, iterations };
+    const decoded = await M.cipherApply({ ...params, input: wrapped, direction: 'decrypt' });
+    const detached = await M.cipherApply({ ...params, input: raw, direction: 'decrypt', salt: saltHex, encEnvelope: 'raw' });
+    const encoded = await M.cipherApply({ ...params, input: plain, direction: 'encrypt', salt: saltHex });
+    check(`OpenSSL enc PBKDF2 ${algorithm} 与独立派生对拍`, eq(decoded.bytes, plain) && eq(detached.bytes, plain) && eq(encoded.bytes, wrapped));
+    const truncated = await M.cipherApply({ ...params, input: wrapped.subarray(0, 9), direction: 'decrypt' }).then(() => false, () => true);
+    check(`OpenSSL enc ${algorithm} 拒绝截断盐`, truncated);
+  }
+  const invalid = await M.cipherApply({ algorithm: 'xor', key: 'aa', text: '001z', direction: 'decrypt', format: 'hex' }).then(() => false, () => true);
+  check('密码工具拒绝不完整或含非法字符的 Hex', invalid);
+}
+
+checkAsyncFeatures().catch(e => check('异步功能回归', false, e.stack || e.message)).then(() => {
+  console.log(`\n结果：${pass} 通过 / ${fail} 失败`);
+  if (fail) { console.log('失败项：\n - ' + failures.join('\n - ')); process.exitCode = 1; }
+});

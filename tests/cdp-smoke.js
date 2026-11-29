@@ -71,6 +71,14 @@ function zeroBmp() {
     const st = await ev(`document.querySelector('#selftest').textContent.match(/自检 — (\\d+) 通过 \\/ (\\d+) 失败/)`);
     if (!st || st[2] !== '0') throw new Error('自检失败：' + JSON.stringify(st));
     diagSelf = { pass: +st[1], fail: +st[2] };
+    await ev(`(() => {
+      const post = Worker.prototype.postMessage;
+      window.supplementJobs = [];
+      Worker.prototype.postMessage = function (job, ...args) {
+        if (job.kind) supplementJobs.push({ kind: job.kind, hasAsset: !!job.asset });
+        return post.call(this, job, ...args);
+      };
+    })()`);
     const { root } = await send('DOM.getDocument', {}, S);
     const { nodeId } = await send('DOM.querySelector', { nodeId: root.nodeId, selector: '#file' }, S);
     await send('DOM.setFileInputFiles', { files: [FIX], nodeId }, S);
@@ -101,6 +109,105 @@ function zeroBmp() {
       return { before, after: cv.style.width, label: document.querySelector('#v-zoom').textContent };
     })()`);
     if (zoom && zoom.after === zoom.before) throw new Error('位平面缩放未生效：' + JSON.stringify(zoom));
+
+    const lsbFixture = path.join(ROOT, 'tests', 'fixtures', 'second_stream.png');
+    if (path.resolve(FIX) !== lsbFixture) {
+      await ev(`document.querySelector('#status').textContent = ''`);
+      await send('DOM.setFileInputFiles', { files: [lsbFixture], nodeId }, S);
+      if (!await waitFor(`document.querySelector('#status').textContent.startsWith('完成：')`)) throw new Error('LSB 测试图未载入');
+    }
+
+    await ev(`(() => {
+      document.querySelector('#v-lsb').click();
+      const dialog = document.querySelector('.lsb-dialog');
+      dialog.querySelector('[name="channels"]').value = 'BRG';
+      dialog.querySelector('[data-lsb-channel="B"][value="2"]').click();
+      dialog.querySelector('[type="submit"]').click();
+    })()`);
+    if (!await waitFor(`document.querySelector('[data-lsb-hex]')?.textContent.startsWith('0000')`)) throw new Error('手选 LSB 没有生成十六进制预览');
+    await ev(`(() => {
+      const original = HTMLAnchorElement.prototype.click;
+      HTMLAnchorElement.prototype.click = function () { document.querySelector('.lsb-dialog').dataset.downloadName = this.download; HTMLAnchorElement.prototype.click = original; };
+      document.querySelector('[data-lsb-action="binary"]').click();
+    })()`);
+    if (!await waitFor(`document.querySelector('.lsb-dialog')?.dataset.downloadName?.endsWith('.bin')`)) throw new Error('手选 LSB 二进制导出失败');
+    await ev(`document.querySelector('[data-lsb-action="analyze"]').click()`);
+    if (!await waitFor(`document.querySelector('#branch-parent') && document.querySelector('#fileinfo').textContent.includes('lsb-') && !document.querySelector('#analyze').disabled`)) throw new Error('手选 LSB 结果未进入分析分支');
+    await ev(`document.querySelector('#branch-parent').click(); document.querySelector('#v-lsb').click()`);
+    await ev(`document.querySelector('[data-lsb-close]').click()`);
+    if (!await waitFor(`!document.querySelector('.lsb-dialog')`)) throw new Error('LSB 弹窗未关闭');
+    const lsbAssets = await ev(`supplementJobs.filter(j => j.kind === 'lsb').map(j => j.hasAsset)`);
+    if (lsbAssets.length < 3 || lsbAssets.filter(Boolean).length !== 1) throw new Error('LSB 同一图像重复拷贝到 Worker');
+    const hexStart = await ev(`(() => {
+      const offset = document.querySelector('[data-hex-offset]');
+      if (!offset) throw new Error('缺少可点击的发现偏移');
+      offset.click();
+      return Number(document.querySelector('#hex-go').value) === Number(offset.dataset.hexOffset);
+    })()`);
+    if (!hexStart) throw new Error('Hex 从发现偏移打开失败');
+    await ev(`(() => {
+      document.querySelector('#hex-mode').value = 'ASCII';
+      document.querySelector('#hex-query').value = 'IHDR';
+      document.querySelector('#hex-find').click();
+    })()`);
+    if (!await waitFor(`document.querySelector('#hex-status').textContent.includes('匹配 0xc') && document.querySelectorAll('.hex-table .selected').length === 4`)) throw new Error('Hex ASCII 搜索或选区失败');
+    await ev(`(() => {
+      document.querySelector('#hex-mode').value = 'Hex';
+      document.querySelector('#hex-query').value = '89 50 4e 47';
+      document.querySelector('#hex-find').click();
+    })()`);
+    if (!await waitFor(`document.querySelector('#hex-go').value === '0x0' && document.querySelector('#hex-status').textContent.includes('匹配 0x0')`)) throw new Error('Hex 查找没有从文件开头续搜');
+    await ev(`document.querySelector('#hex-find').click()`);
+    if (!await waitFor(`document.querySelector('#hex-status').textContent.includes('没有更多匹配')`)) throw new Error('Hex 唯一匹配续搜没有停下');
+    await ev(`document.querySelector('#hex-next').click(); document.querySelector('#hex-prev').click(); document.querySelector('#hex-branch').click()`);
+    if (!await waitFor(`document.querySelector('#fileinfo').textContent.includes('slice-0x0-0x4.bin') && document.querySelector('#branch-parent') && !document.querySelector('#analyze').disabled`)) throw new Error('Hex 选区未进入分析分支');
+    await ev(`document.querySelector('#branch-parent').click()`);
+    const opaqueMode = await ev(`(() => {
+      const mode = document.querySelector('#v-rgb-opaque');
+      const bits = document.querySelector('#v-bit');
+      mode.click();
+      const enabled = mode.checked && bits.disabled;
+      mode.click();
+      return enabled && !bits.disabled;
+    })()`);
+    if (!opaqueMode) throw new Error('忽略透明度预览与位平面无法切换');
+    await ev(`Array.from(document.querySelectorAll('.art')).find(x => x.querySelector('.n').textContent.startsWith('png-second-stream-image-')).querySelector('[data-art-action="analyze"]').click()`);
+    if (!await waitFor(`document.querySelector('#branch-parent') && document.querySelector('#fileinfo').textContent.includes('png-second-stream-image-') && !document.querySelector('#analyze').disabled && document.querySelector('#v-canvas')?.width > 1`)) throw new Error('从解码后的像素生成 PNG 分支失败');
+
+    // 一个原图可以分出 PNG 和 ZIP，切换分支时保留原分析。
+    const branchFile = path.join(PROFILE, 'branch-root.png');
+    fs.writeFileSync(branchFile, Buffer.concat(['nested_png.png', 'zip_plain.zip'].map(f => fs.readFileSync(path.join(ROOT, 'tests', 'fixtures', f)))));
+    await send('DOM.setFileInputFiles', { files: [branchFile], nodeId }, S);
+    if (!await waitFor(`document.querySelector('#status').textContent.startsWith('完成：') && document.querySelector('#result').textContent.includes('branch-root.png')`)) throw new Error('分支测试未加载原图');
+    await ev(`(() => {
+      window.clickBranchArtifact = (suffix, action) => {
+        const card = Array.from(document.querySelectorAll('.art')).find(x => x.querySelector('.n').textContent.endsWith(suffix));
+        if (!card) throw new Error('缺少分支产物 ' + suffix);
+        card.querySelector('[data-art-action="' + action + '"]').click();
+      };
+      clickBranchArtifact('.png', 'analyze');
+    })()`);
+    if (!await waitFor(`document.querySelector('#branch-parent') && document.querySelector('#fileinfo').textContent.includes('carved-') && !document.querySelector('#analyze').disabled`)) throw new Error('图片产物未进入分析分支');
+    await ev(`document.querySelector('#branch-parent').click()`);
+    if (!await waitFor(`document.querySelector('#fileinfo').textContent.includes('branch-root.png')`)) throw new Error('无法恢复父节点');
+    const branchDownload = await ev(`(() => {
+      const click = HTMLAnchorElement.prototype.click;
+      let saved = '';
+      try { HTMLAnchorElement.prototype.click = function () { saved = this.download; }; clickBranchArtifact('.zip', 'both'); }
+      finally { HTMLAnchorElement.prototype.click = click; }
+      return saved;
+    })()`);
+    if (!branchDownload.endsWith('.zip') || !await waitFor(`document.querySelector('#fileinfo').textContent.includes('.zip') && !document.querySelector('#analyze').disabled`)) throw new Error('压缩包未下载并继续分析');
+    await ev(`document.querySelector('#open-branches').click()`);
+    const branches = await ev(`(() => {
+      const root = document.querySelector('#branch-graph > ul > li');
+      const children = Array.from(root.querySelectorAll(':scope > ul > li > button'));
+      root.querySelector('button').click();
+      return { names: children.map(b => b.querySelector('b').textContent), rootRestored: document.querySelector('#fileinfo').textContent.includes('branch-root.png') };
+    })()`);
+    if (branches.names.length !== 2 || !branches.names.some(n => n.endsWith('.png')) || !branches.names.some(n => n.endsWith('.zip')) || !branches.rootRestored) throw new Error('分支图或导航异常：' + JSON.stringify(branches));
+    await ev(`document.querySelector('#open-branches').click(); document.querySelector('#branch-graph > ul > li > ul > li > button').click()`);
+    if (!await waitFor(`document.querySelector('#fileinfo').textContent.includes('carved-') && document.querySelector('#content').style.display !== 'none'`)) throw new Error('从分支图打开子节点失败');
 
     // 批量：两个同尺寸图 → 批量列表 + 双图对比
     const FIX2 = process.env.FIX2 || path.join(ROOT, 'tests', 'fixtures', 'deep_lsb.png');
@@ -213,6 +320,7 @@ function zeroBmp() {
     const media = {};
     const mediaFiles = [
       ['wav', 'wav_morse.wav'],
+      ['stereo', 'wav_stereo_lsb.wav'],
       ['pcap', 'pcap_http.pcap'],
       ['pcapng', 'pcap_ng.pcapng']
     ];
@@ -225,6 +333,7 @@ function zeroBmp() {
         throw new Error(key + ' 分析未完成：' + await ev(`document.querySelector('#status').textContent`));
       }
       if (key === 'wav') {
+        if (!await waitFor(`document.querySelector('#a-spec-note').textContent.includes('Hz')`)) throw new Error('WAV 频谱 Worker 未完成');
         const w = await ev(`({
           waveW: document.querySelector('#a-wave') ? document.querySelector('#a-wave').width : 0,
           specW: document.querySelector('#a-spec') ? document.querySelector('#a-spec').width : 0,
@@ -234,7 +343,13 @@ function zeroBmp() {
         })`);
         if (!w.waveW || !w.specW || !/Hz/.test(w.note) || w.text.indexOf('Morse: SOS') < 0) throw new Error('WAV 视图异常：' + JSON.stringify(w));
         if (!w.specDl) throw new Error('WAV 缺少频谱下载按钮');
+        await ev(`(() => { const fft = document.querySelector('#a-fft'); fft.value = '512'; fft.dispatchEvent(new Event('change')); fft.value = '2048'; fft.dispatchEvent(new Event('change')); })()`);
+        if (!await waitFor(`document.querySelector('#a-spec').height === 1024 && !document.querySelector('#a-spec-dl').disabled`)) throw new Error('WAV 快速切换 FFT 后显示过期结果');
         media.wav = { waveW: w.waveW, specW: w.specW, note: w.note };
+      } else if (key === 'stereo') {
+        await ev(`document.querySelector('#xy-panel').open = true`);
+        if (!await waitFor(`document.querySelector('#xy-note').textContent.includes('X 左声道') && !document.querySelector('#xy-dl').disabled`)) throw new Error('双声道 WAV 示波器没有绘制或无法导出');
+        media.xy = true;
       } else if (key === 'pcap') {
         const p = await ev(`({
           rows: document.querySelectorAll('.pcap-table tbody tr').length,
@@ -487,14 +602,53 @@ function zeroBmp() {
       const custom = out.value;
       inp.value = 'ZmxhZ3ticnV0ZV9jZHB9';
       document.querySelector('#codec-brute').click();
-      const hits = document.querySelectorAll('.codec-hit').length;
-      return { shown: getComputedStyle(pane).display !== 'none', b64, custom, hits, alphaShown: alpha.style.display !== 'none', defaultOp, hasB92, hasB100 };
+      return { shown: getComputedStyle(pane).display !== 'none', b64, custom, alphaShown: alpha.style.display !== 'none', defaultOp, hasB92, hasB100 };
     })()`);
+    if (!await waitFor(`document.querySelectorAll('.codec-hit').length > 0 && !document.querySelector('#codec-brute').disabled`)) throw new Error('编码爆破 Worker 没有返回候选');
+    extra.codec.hits = await ev(`document.querySelectorAll('.codec-hit').length`);
     if (!extra.codec.shown || extra.codec.b64 !== 'flag{codec_cdp}' || extra.codec.custom !== 'flag{custom_cdp}'
       || extra.codec.hits < 1 || !extra.codec.alphaShown
       || extra.codec.defaultOp !== 'base64-decode' || !extra.codec.hasB92 || !extra.codec.hasB100) {
       throw new Error('编码工具页异常：' + JSON.stringify(extra.codec));
     }
+    await ev(`(() => {
+      document.querySelector('#codec-mode-cipher').click();
+      const alg = document.querySelector('#cipher-algorithm');
+      alg.value = 'AES-GCM';
+      alg.dispatchEvent(new Event('change'));
+      document.querySelector('#cipher-key').value = '00'.repeat(16);
+      document.querySelector('#cipher-parameter').value = '00'.repeat(12);
+      document.querySelector('#cipher-format').value = 'hex';
+      document.querySelector('#cipher-in').value = '00'.repeat(16);
+      document.querySelector('#cipher-run').click();
+    })()`);
+    const gcmExample = '0388dace60b6a392f328c2b971b2fe78ab6e47d42cec13bdf53a67b21257bddf';
+    if (!await waitFor(`document.querySelector('#cipher-out').value.toLowerCase() === ${JSON.stringify(gcmExample)}`)) throw new Error('file:// AES-GCM 加密失败：' + await ev(`document.querySelector('#cipher-note').textContent`));
+    await ev(`(() => {
+      document.querySelector('#cipher-detach').click();
+      document.querySelector('#cipher-use-parameter').click();
+      document.querySelector('#cipher-in').value = document.querySelector('#cipher-out').value;
+      document.querySelector('#cipher-tag').value = document.querySelector('#cipher-tag-value').value;
+      document.querySelector('#cipher-run').click();
+    })()`);
+    if (!await waitFor(`document.querySelector('#cipher-out').value === '00'.repeat(16)`)) throw new Error('file:// AES-GCM 解密失败：' + await ev(`document.querySelector('#cipher-note').textContent`));
+    await ev(`(() => {
+      const alg = document.querySelector('#cipher-algorithm');
+      alg.value = 'caesar'; alg.dispatchEvent(new Event('change'));
+      const dir = document.querySelector('#cipher-direction');
+      dir.value = 'encrypt'; dir.dispatchEvent(new Event('change'));
+      const fmt = document.querySelector('#cipher-format');
+      fmt.value = 'utf8'; fmt.dispatchEvent(new Event('change'));
+      document.querySelector('#cipher-key').value = '3';
+      document.querySelector('#cipher-in').value = 'abc';
+      document.querySelector('#cipher-run').click();
+    })()`);
+    if (!await waitFor(`document.querySelector('#cipher-out').value === 'def'`)) throw new Error('凯撒表单加密失败：' + await ev(`document.querySelector('#cipher-note').textContent`));
+    await ev(`(() => { const alg = document.querySelector('#cipher-algorithm'); alg.value = 'columnar'; alg.dispatchEvent(new Event('change')); })()`);
+    if (!await ev(`document.querySelector('#cipher-hint').textContent.includes('空格')`)) throw new Error('古典密码没有标注非字母处理');
+    const dispatched = await ev(`supplementJobs.map(j => j.kind)`);
+    if (!['audio-spectrum', 'brute-codec', 'hex-search'].every(k => dispatched.includes(k))) throw new Error('缺少 Worker 任务：' + JSON.stringify(dispatched));
+    await ev(`document.querySelector('#codec-mode-encoding').click()`);
     await ev(`document.querySelector('#viewtabs [data-view="analysis"]').click()`);
 
     // 可选：对真实赛题跑一遍「候选尺寸 → 修复 → 重新分析」
@@ -782,6 +936,28 @@ function zeroBmp() {
     const fallback = await ev(`({ worker: (window.MDZ_DIAG || {}).worker || 'none', findings: document.querySelectorAll('.finding').length })`);
     if (fallback.worker !== 'dead' || fallback.findings < 1) throw new Error('降级补跑异常：' + JSON.stringify(fallback));
     extra.workerFallback = fallback;
+    // Worker 已死：Hex 搜索和新密码工具也要走主线程回退
+    await ev(`document.querySelector('#open-hex').click()`);
+    if (!await waitFor(`!!document.querySelector('.hex-dialog')`)) throw new Error('Worker 不可用时 Hex 查看器打不开');
+    await ev(`(() => { document.querySelector('#hex-mode').value = 'ASCII'; document.querySelector('#hex-query').value = 'IHDR'; document.querySelector('#hex-find').click(); })()`);
+    if (!await waitFor(`document.querySelector('#hex-status').textContent.includes('匹配')`)) throw new Error('Worker 不可用时 Hex 搜索没有回退主线程');
+    await ev(`document.querySelector('#hex-close').click()`);
+    await ev(`document.querySelector('#viewtabs [data-view="codec"]').click()`);
+    await ev(`(() => {
+      document.querySelector('#codec-mode-cipher').click();
+      const alg = document.querySelector('#cipher-algorithm');
+      alg.value = 'caesar'; alg.dispatchEvent(new Event('change'));
+      const dir = document.querySelector('#cipher-direction');
+      dir.value = 'encrypt'; dir.dispatchEvent(new Event('change'));
+      const fmt = document.querySelector('#cipher-format');
+      fmt.value = 'utf8'; fmt.dispatchEvent(new Event('change'));
+      document.querySelector('#cipher-key').value = '3';
+      document.querySelector('#cipher-in').value = 'abc';
+      document.querySelector('#cipher-run').click();
+    })()`);
+    if (!await waitFor(`document.querySelector('#cipher-out').value === 'def'`)) throw new Error('Worker 不可用时密码工具没有回退主线程：' + await ev(`document.querySelector('#cipher-note').textContent`));
+    extra.workerFallbackTools = true;
+    await ev(`document.querySelector('#viewtabs [data-view="analysis"]').click()`);
 
     console.log('PASS cdp-smoke:', JSON.stringify(Object.assign({}, diag, { selftest: diagSelf, zoom, batch: bd, active, diff: diffDiag, diffMode, zero: zd, cap: cd, media, extra })));
 

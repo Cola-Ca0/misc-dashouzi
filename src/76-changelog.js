@@ -10,9 +10,10 @@
       group: '图像',
       items: [
         'PNG / JPEG / GIF / BMP / ICO 像素解码，LSB 按位、通道、顺序、打包方式穷举',
+        'LSB 手选组合：R/G/B/A 独立勾位、通道顺序、行列读取、MSB/LSB 打包，支持预览、导出和继续分析',
         'PNG chunk 与 CRC、双 zlib、多余扫描行、tEXt/zTXt/iTXt、PLTE、APNG；BMP 文件头/调色板/夹缝；GIF 逐帧；JPEG 段/EXIF/缩略图',
         '声明尺寸 ≠ 实际数据：PNG/BMP/JPEG/GIF 尺寸反推 + 一键修复',
-        '画字检测、频域峰值、调色板隐写、双图对比、位平面查看器',
+        '画字检测、频域峰值、调色板隐写、双图对比、位平面查看器、透明像素 RGB 预览',
         'TGA（真彩/调色板/灰度 + RLE）、PSD（图层/隐藏层预览/合成图）、PCX（RLE/16/256 色）',
         'TIFF 像素解码：无压缩/PackBits/LZW/Deflate、16 位、predictor 2，解出的图继续走 LSB 扫描',
         'Java class 常量池字符串与 flag；SQLite 行扫描；Git 松散对象与 packfile',
@@ -41,7 +42,7 @@
     {
       group: '音频与流量',
       items: [
-        'WAV：PCM 8/16/24/32bit、逐采样与逐字节 LSB、波形、FFT 频谱、Morse',
+        'WAV：PCM 8/16/24/32bit、逐采样与逐字节 LSB、波形、FFT 频谱、Morse、双声道 XY 示波器',
         'MP3：ID3v2.2/2.3/2.4 文本帧、APIC、ID3v1、数据区字符串',
         'FLAC：STREAMINFO/Vorbis 注释/PICTURE/APPLICATION/非零 PADDING，内嵌图片直接出产物',
         'PCAP / PCAPNG：TCP 乱序重组、DNS、HTTP、TTL 异常、流产物',
@@ -54,17 +55,47 @@
         '魔数识别 + 扩展名对账（真身与扩展名不符时点名）',
         'strings / UTF-16 扫描、编码自动链（hex/base64/base32/base85/base91/uu/URL/HTML）；解出来是文件就切产物',
         '编码工具页（纯本机、不需要 companion）：Base16/32/36/45/58/58Check/62/64/64URL/85/85(IPv6)/Z85/91/92/100、URL、HTML、QP、Unicode、UU、ROT13/47、Atbash、摩斯、培根、A1Z26、二/八/十进制字节，全部可编可解',
+        '密码工具：凯撒、维吉尼亚、仿射、栅栏、列置换、Playfair、希尔（2×2）、字母频率与重合指数、字节 XOR、AES-GCM/CBC/CTR、OpenSSL enc PBKDF2',
         '自定义 Base 表：任意字母表编码/解码（换表 Base64、Base32 直接填表），长度 2/4/8/16/32/64 走位流，其余走大整数',
         '编码爆破：常见解码器 + ROT1-25 + Atbash + 三层自动链全跑，按可读性与 flag 命中排序，点一条直接载入',
         '不可见字符隐写：零宽字符、Unicode Tag（U+E0000 区）、变体选择符（VS1–VS240）三种都还原成文本/产物',
         'flag 模板可改、自动汇总；报告导出（完整/速报/WP）',
         '批量最多 50 个文件、递归 3 层（可在设置里调，最多 64 个文件）、深度扫描',
+        '产物可直接分析或下载并分析，节点编辑器内可沿分支切回原文件或查看其它子节点',
+        'Hex 查看器：从发现跳到偏移、ASCII/Hex 搜索、下载选区或继续分析',
         '分析在 Web Worker 里跑：大文件不卡界面，随时可取消；Worker 建不起来会自动退回主线程'
       ]
     }
   ];
 
   const CHANGELOG = [
+    {
+      version: '1.2.1', date: '2026-11-29', title: 'v1.2 补充：密码互操作与 Hex 查看',
+      added: [
+        'AES-GCM 支持分开填写、查看与复制 Tag；AES-CBC/CTR 支持 OpenSSL enc PBKDF2 口令、Salted__ 封装和独立盐',
+        '古典密码增加列置换、Playfair、希尔（2×2）和可复制的字母频率/重合指数',
+        'Hex 查看器支持点偏移跳转、ASCII/Hex 搜索、下载选区和分析选区'
+      ],
+      fixed: [
+        '编码爆破、音频波形和频谱计算在 Worker 中执行；切换音频选项时丢弃过期频谱',
+        '同一图像的 LSB 预览、导出和分析复用 Worker 中的像素缓冲',
+        'Worker 不可用时，手选 LSB、密码工具、Hex 搜索、字母统计、频谱、分支和图片导出回退主线程',
+        'Hex「查找下一个」在唯一匹配处不再反复命中；古典密码标注哪些算法会丢弃非字母'
+      ]
+    },
+    {
+      version: '1.2.0', date: '2026-11-29', title: '手选 LSB、产物分支与密码工具',
+      added: [
+        '位平面查看器新增「选择组合」，支持按通道勾位、按行列读取、文本和 Hex 预览、导出与继续分析',
+        '产物可直接分析或下载并分析，节点编辑器内可点选原文件和各级产物',
+        '工具箱增加凯撒、维吉尼亚、仿射、栅栏、字节 XOR 和 AES-GCM/CBC/CTR 加解密',
+        '位平面查看器增加透明像素 RGB 预览，双声道 WAV 增加可导出的 XY 示波器'
+      ],
+      fixed: [
+        '只有像素预览的图片产物可以导出 PNG，并保留 16 位通道和透明像素的 RGB 值',
+        '继续分析产物时保留父文件的分析结果，可随时返回'
+      ]
+    },
     {
       version: '1.1.0', date: '2026-11-19', title: '编码工具箱与格式大扩展',
       added: [

@@ -1919,6 +1919,21 @@ def fixture_qr(rot=0):
 def fixture_qr_rot():
     return fixture_qr(1)
 
+
+def _lzma_unknown(payload):
+    """声明长度字段改为全 0xFF（未知），用于 64KB 探针回归（0e82023）。"""
+    comp = lzma.compress(payload, format=lzma.FORMAT_ALONE)
+    return comp[:5] + b"\xff" * 8 + comp[13:]
+
+
+def fixture_lzma_unknown_binary():
+    return _lzma_unknown(bytes(range(32)) * 4096)   # 128KB 非文本输出
+
+
+def fixture_lzma_unknown_text():
+    return _lzma_unknown(b"flag{lzma_probe_full_decode}\n" * 3000)
+
+
 FIXTURES = [
     ("second_stream.png", fixture_second_stream, ["第二条 zlib 流", "flag{second_stream_lsb}"]),
     ("bad_crc_height.png", fixture_bad_crc_height, ["IHDR 宽高可能被改过"]),
@@ -2050,6 +2065,8 @@ FIXTURES = [
     ("zero_width.txt", fixture_zw_text, ["零宽字符隐写", "flag{zero_width}"]),
     ("qr_flag.png", fixture_qr, ["二维码", "flag{qr_builtin}"]),
     ("qr_flag_rot.png", fixture_qr_rot, ["二维码", "flag{qr_builtin}"]),
+    ("lzma_unknown_binary.bin", fixture_lzma_unknown_binary, ["文件内发现 LZMA 流"]),
+    ("lzma_unknown_text.bin", fixture_lzma_unknown_text, ["已解压", "flag{lzma_probe_full_decode}"]),
 ]
 
 

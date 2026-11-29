@@ -931,6 +931,264 @@
     return out.slice(0, o.limit || 30);
   }
 
+  const CIPHER_MAX_BYTES = 4 * 1024 * 1024;
+  const CIPHER_MAX_OVERHEAD = 40; // enc 文件头、盐和 CBC 填充
+  const CLASSIC_CIPHERS = ['caesar', 'vigenere', 'affine', 'rail-fence', 'columnar', 'playfair', 'hill'];
+  const AES_MODES = ['AES-GCM', 'AES-CBC', 'AES-CTR'];
+  const LETTERS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
+  const SALTED_HEADER = utf8Bytes('Salted__');
+  const mod26 = n => ((n % 26) + 26) % 26;
+  const inverse26 = n => Array.from({ length: 26 }, (_, i) => i).find(i => mod26(n * i) === 1);
+
+  function cipherHex(value, label) {
+    const s = String(value || '').replace(/\s/g, '');
+    if (s.length % 2 || !/^[0-9a-f]*$/i.test(s)) throw new Error(`${label}须为完整的十六进制字节`);
+    return hexDecode(s);
+  }
+
+  function cipherInput(text, format) {
+    if (format === 'hex') return cipherHex(text, '输入');
+    if (format === 'utf8') return utf8Bytes(text);
+    if (format === 'base64') {
+      const s = text.replace(/\s/g, '');
+      if (!/^[A-Za-z0-9+/]*={0,2}$/.test(s)) throw new Error('输入不是有效的 Base64');
+      const b = MDZ.b64decode(s);
+      const encoded = b && MDZ.b64encode(b);
+      if (s && (!encoded || (s !== encoded && s !== encoded.replace(/=+$/, '')))) throw new Error('输入不是有效的 Base64');
+      return b || new Uint8Array(0);
+    }
+    throw new Error('请选择输入格式');
+  }
+
+  function railFence(text, rails, decrypt) {
+    const units = Array.from(text);
+    if (rails >= units.length) return text;
+    const cycle = 2 * (rails - 1);
+    const row = i => {
+      const k = i % cycle;
+      return Math.min(k, cycle - k);
+    };
+    if (!decrypt) {
+      const rows = Array.from({ length: rails }, () => []);
+      units.forEach((c, i) => rows[row(i)].push(c));
+      return rows.map(r => r.join('')).join('');
+    }
+    const offsets = new Uint32Array(rails);
+    units.forEach((_, i) => offsets[row(i)]++);
+    let cursor = 0;
+    for (let i = 0; i < rails; i++) {
+      const len = offsets[i];
+      offsets[i] = cursor;
+      cursor += len;
+    }
+    return units.map((_, i) => units[offsets[row(i)]++]).join('');
+  }
+
+  function columnar(text, key, decrypt) {
+    if (!/^[a-z0-9]{2,64}$/i.test(key)) throw new Error('列置换密钥须为 2–64 位英文字母或数字');
+    const chars = Array.from(text);
+    const width = key.length;
+    const order = Array.from(key.toUpperCase(), (c, i) => ({ code: c.charCodeAt(0), i }))
+      .sort((a, b) => a.code - b.code || a.i - b.i);
+    const out = [];
+    let cursor = 0;
+    for (const { i } of order) {
+      for (let j = i; j < chars.length; j += width) {
+        if (decrypt) out[j] = chars[cursor++];
+        else out.push(chars[j]);
+      }
+    }
+    return out.join('');
+  }
+
+  function playfair(text, key, decrypt) {
+    if (!/^[a-z ]{1,1024}$/i.test(key) || !/[a-z]/i.test(key)) throw new Error('Playfair 密钥须含英文字母');
+    const normalize = s => s.replace(/[^a-z]/gi, '').toUpperCase().replace(/J/g, 'I');
+    const square = Array.from(new Set(normalize(key + LETTERS)));
+    const s = normalize(text);
+    const delta = decrypt ? 4 : 1;
+    if (decrypt && (s.length % 2)) throw new Error('Playfair 密文须有偶数字母');
+    let out = '';
+    for (let i = 0; i < s.length;) {
+      const a = s[i++];
+      const b = !decrypt && (!s[i] || a === s[i]) ? (a === 'X' ? 'Q' : 'X') : s[i++];
+      const x = square.indexOf(a), y = square.indexOf(b);
+      const r1 = Math.floor(x / 5), r2 = Math.floor(y / 5), c1 = x % 5, c2 = y % 5;
+      if (r1 === r2) out += square[r1 * 5 + (c1 + delta) % 5] + square[r2 * 5 + (c2 + delta) % 5];
+      else if (c1 === c2) out += square[((r1 + delta) % 5) * 5 + c1] + square[((r2 + delta) % 5) * 5 + c2];
+      else out += square[r1 * 5 + c2] + square[r2 * 5 + c1];
+    }
+    return out;
+  }
+
+  function hill(text, key, decrypt) {
+    if (!/^[+-]?\d{1,9}(?:\s*,\s*[+-]?\d{1,9}){3}$/.test(key)) throw new Error('希尔密钥格式为 a,b,c,d');
+    let [a, b, c, d] = key.split(',').map(n => mod26(Number(n)));
+    const inv = inverse26(a * d - b * c);
+    if (!inv) throw new Error('密钥矩阵行列式须与 26 互质');
+    if (decrypt) [a, b, c, d] = [inv * d, -inv * b, -inv * c, inv * a];
+    let s = text.replace(/[^a-z]/gi, '').toUpperCase();
+    if (s.length % 2) {
+      if (decrypt) throw new Error('2×2 希尔密文须有偶数字母');
+      s += 'X';
+    }
+    let out = '';
+    for (let i = 0; i < s.length; i += 2) {
+      const x = s.charCodeAt(i) - 65, y = s.charCodeAt(i + 1) - 65;
+      out += LETTERS[mod26(a * x + b * y)] + LETTERS[mod26(c * x + d * y)];
+    }
+    return out;
+  }
+
+  function letterStatistics(text) {
+    if (text.length > 256 * 1024) throw new Error('文字统计输入超过 256 Ki 字符');
+    const counts = new Uint32Array(26);
+    let total = 0;
+    for (let i = 0; i < text.length; i++) {
+      const index = (text.charCodeAt(i) | 32) - 97;
+      if (index < 0 || index >= 26) continue;
+      counts[index]++;
+      total++;
+    }
+    const pairs = counts.reduce((sum, n) => sum + n * (n - 1), 0);
+    return { counts, total, index: total > 1 ? pairs / (total * (total - 1)) : null };
+  }
+
+  function classicCipher(algorithm, text, key, decrypt) {
+    if (text.length > 256 * 1024) throw new Error('古典密码输入超过 256 Ki 字符');
+    const direction = decrypt ? -1 : 1;
+    let transform;
+    switch (algorithm) {
+      case 'caesar':
+        if (!/^[+-]?\d{1,9}$/.test(key)) throw new Error('位移须为整数');
+        return rotN(text, mod26(direction * Number(key)));
+      case 'vigenere': {
+        if (!/^[a-z]{1,1024}$/i.test(key)) throw new Error('维吉尼亚密钥须为英文字母');
+        const a = key.toUpperCase();
+        let i = 0;
+        transform = n => mod26(n + direction * (a.charCodeAt(i++ % a.length) - 65));
+        break;
+      }
+      case 'affine': {
+        if (!/^[+-]?\d{1,9}\s*,\s*[+-]?\d{1,9}$/.test(key)) throw new Error('仿射密钥格式为 a,b');
+        const [a, b] = key.split(',').map(n => mod26(Number(n)));
+        const inv = inverse26(a);
+        if (!inv) throw new Error('a 须与 26 互质');
+        transform = decrypt ? n => mod26(inv * (n - b)) : n => mod26(a * n + b);
+        break;
+      }
+      case 'rail-fence': {
+        const rails = /^\d{1,3}$/.test(key) ? Number(key) : 0;
+        if (rails < 2 || rails > 256) throw new Error('栅栏行数须为 2–256');
+        return railFence(text, rails, decrypt);
+      }
+      case 'columnar': return columnar(text, key, decrypt);
+      case 'playfair': return playfair(text, key, decrypt);
+      case 'hill': return hill(text, key, decrypt);
+    }
+    return text.replace(/[a-z]/gi, c => {
+      const code = c.charCodeAt(0);
+      const base = code < 97 ? 65 : 97;
+      return String.fromCharCode(base + transform(code - base));
+    });
+  }
+
+  async function opensslEncParams(params, bytes, passphrase) {
+    const { direction, salt, saltBytes, encHash, encWidth, iterations, encEnvelope } = params;
+    const width = Number(encWidth || 256), count = Number(iterations || 10000), saltLength = Number(saltBytes || 8);
+    const hash = encHash || 'SHA-256';
+    if (!passphrase.length || ![128, 192, 256].includes(width) || !['SHA-1', 'SHA-256', 'SHA-384', 'SHA-512'].includes(hash) ||
+        !Number.isInteger(count) || count < 1 || count > 1000000 || !Number.isInteger(saltLength) || saltLength < 1 || saltLength > 16) {
+      throw new Error('请核对口令及 PBKDF2 参数');
+    }
+    if (String(salt || '').length > 128) throw new Error('盐太长');
+    let s = cipherHex(salt, '盐');
+    if (s.length && s.length !== saltLength) throw new Error(`盐须为 ${saltLength} 字节`);
+    const envelope = encEnvelope !== 'raw';
+    if (direction === 'decrypt' && envelope && SALTED_HEADER.every((b, i) => bytes[i] === b)) {
+      if (bytes.length < SALTED_HEADER.length + saltLength) throw new Error('Salted__ 文件头被截断');
+      const headerSalt = bytes.subarray(SALTED_HEADER.length, SALTED_HEADER.length + saltLength);
+      if (s.length && !s.every((b, i) => b === headerSalt[i])) throw new Error('填写的盐与文件头不一致');
+      s = headerSalt;
+      bytes = bytes.subarray(SALTED_HEADER.length + saltLength);
+    } else if (direction === 'encrypt' && envelope && !s.length) {
+      s = root.crypto.getRandomValues(new Uint8Array(saltLength));
+    }
+    if (!s.length) throw new Error('请提供 Salted__ 密文或填写盐');
+    const base = await root.crypto.subtle.importKey('raw', utf8Bytes(passphrase), 'PBKDF2', false, ['deriveBits']);
+    const derived = new Uint8Array(await root.crypto.subtle.deriveBits({ name: 'PBKDF2', hash, salt: s, iterations: count }, base, width + 128));
+    return { bytes, key: derived.subarray(0, width / 8), iv: derived.subarray(width / 8), salt: s, envelope };
+  }
+
+  async function cipherApply(params) {
+    const { algorithm, direction, format, input, parameter, aad, counterBits, tagBits, tag } = params;
+    const text = String(params.text || '');
+    const passphrase = String(params.key || '');
+    const key = passphrase.trim();
+    if (!['encrypt', 'decrypt'].includes(direction)) throw new Error('请选择加密或解密');
+    if (CLASSIC_CIPHERS.includes(algorithm)) return { text: classicCipher(algorithm, text, key, direction === 'decrypt') };
+    if (text.length > 3 * CIPHER_MAX_BYTES || passphrase.length > 4096 || String(aad || '').length > 24576 || String(parameter || '').length > 128 || String(tag || '').length > 128) {
+      throw new Error('输入或参数过长');
+    }
+    let bytes = input ?? cipherInput(text, format);
+    const overhead = AES_MODES.includes(algorithm) && direction === 'decrypt' ? (params.keySource === 'openssl' ? CIPHER_MAX_OVERHEAD : 16) : 0;
+    if (!(bytes instanceof Uint8Array) || bytes.length > CIPHER_MAX_BYTES + overhead) throw new Error('输入超过 4 MiB');
+    if (algorithm === 'xor') {
+      const rawKey = cipherHex(key, '密钥');
+      if (!rawKey.length) throw new Error('请填写 XOR 密钥');
+      return { bytes: Uint8Array.from(bytes, (b, i) => b ^ rawKey[i % rawKey.length]) };
+    }
+    if (!AES_MODES.includes(algorithm)) throw new Error('未知密码算法');
+    if (!root.crypto?.subtle) throw new Error('当前浏览器未启用 Web Crypto');
+    const gcm = algorithm === 'AES-GCM';
+    let rawKey, iv, enc;
+    if (params.keySource === 'openssl' && !gcm) {
+      enc = await opensslEncParams(params, bytes, passphrase);
+      ({ bytes, key: rawKey, iv } = enc);
+    } else {
+      rawKey = cipherHex(key, '密钥');
+      if (![16, 24, 32].includes(rawKey.length)) throw new Error('AES 密钥须为 16、24 或 32 字节');
+      const ivLength = gcm ? 12 : 16;
+      const nonce = cipherHex(parameter, 'IV / Counter');
+      iv = !nonce.length && direction === 'encrypt' ? root.crypto.getRandomValues(new Uint8Array(ivLength)) : nonce;
+      if (iv.length !== ivLength) throw new Error(`IV / Counter 须为 ${ivLength} 字节`);
+    }
+    const settings = { name: algorithm };
+    if (algorithm === 'AES-CTR') {
+      const length = enc ? 128 : Number(counterBits || 128);
+      if (!Number.isInteger(length) || length < 1 || length > 128) throw new Error('Counter 位数须为 1–128');
+      settings.counter = iv;
+      settings.length = length;
+    } else {
+      settings.iv = iv;
+      if (gcm) {
+        const tagLength = Number(tagBits || 128);
+        if (![32, 64, 96, 104, 112, 120, 128].includes(tagLength)) throw new Error('GCM 认证标签长度不合法');
+        settings.tagLength = tagLength;
+        settings.additionalData = cipherHex(aad, 'AAD');
+        if (direction === 'decrypt' && tag) {
+          const detached = cipherHex(tag, 'Tag');
+          if (detached.length !== tagLength / 8) throw new Error('Tag 字节数与认证标签长度不符');
+          bytes = MDZ.concatBytes([bytes, detached]);
+        }
+      }
+    }
+    const imported = await root.crypto.subtle.importKey('raw', rawKey, algorithm, false, [direction]);
+    try {
+      const output = new Uint8Array(await root.crypto.subtle[direction](settings, imported, bytes));
+      const result = { bytes: output, parameter: hexEncode(iv) };
+      if (enc) {
+        result.salt = hexEncode(enc.salt);
+        if (direction === 'encrypt' && enc.envelope) result.bytes = MDZ.concatBytes([SALTED_HEADER, enc.salt, output]);
+      } else if (gcm && direction === 'encrypt') {
+        result.tag = hexEncode(output.subarray(output.length - settings.tagLength / 8));
+      }
+      return result;
+    } catch (_) {
+      throw new Error(direction === 'decrypt' ? '解密失败，请核对密钥、参数和输入' : '加密失败，请核对参数和输入');
+    }
+  }
+
   Object.assign(MDZ, {
     b32decode, a85decode, b91decode, uudecode,
     rotN, rot47, atbash, urlDecode, htmlDecode,
@@ -943,6 +1201,6 @@
     urlEncode, htmlEncode, unicodeEncode, unicodeDecode, morseEncode, morseDecode,
     baconEncode, baconDecode, a1z26Encode, a1z26Decode, binEncode, binDecode,
     octEncode, octDecode, decEncode, decDecode, baseCustomEncode, baseCustomDecode,
-    CODEC_OPS, codecApply, bruteDecode, MORSE_A, MORSE_REV
+    CODEC_OPS, codecApply, bruteDecode, CIPHER_MAX_BYTES, CIPHER_MAX_OVERHEAD, CLASSIC_CIPHERS, AES_MODES, cipherApply, letterStatistics, MORSE_A, MORSE_REV
   });
 })(typeof globalThis !== 'undefined' ? globalThis : this);

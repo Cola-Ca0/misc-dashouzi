@@ -22,6 +22,7 @@
 
   const state = {
     items: [], activeIdx: -1, file: null, bytes: null, result: null, layer: 'all', viewerIdx: 0, urls: [], busy: false, ignored: 0,
+    branches: [], activeBranch: null,
     companion: { url: cpPrefs.url || M.COMPANION_DEFAULT_URL || 'http://127.0.0.1:8765', token: cpPrefs.token || '', status: null, last: null, busy: false, error: '' }
   };
   // 启动脚本用 URL 片段注入 token：不经过网络、不进服务器日志，读完立刻从地址栏抹掉
@@ -58,6 +59,9 @@
   if (state.companion.token) startHeartbeat();
 
   const MAX_BATCH = 50;
+  const MAX_BRANCHES = 16, MAX_BRANCH_DEPTH = 8, MAX_BRANCH_INPUT = 32 * 1024 * 1024;
+  const BRANCH_CACHE_BYTES = 96 * 1024 * 1024;
+  const branchBySource = new WeakMap();
   let loadSeq = 0, analyzeSeq = 0, renderSeq = 0;
 
   function esc(s) {
@@ -228,6 +232,9 @@
     const use = list.slice(0, MAX_BATCH);
     state.ignored = list.length - use.length;
     state.items = use.map(f => ({ file: f, name: f.name || 'input', bytes: null, result: null, status: '待读取', error: null }));
+    state.branches = [];
+    state.activeBranch = null;
+    renderBranches();
     state.activeIdx = -1;
     state.result = null;
     state.bytes = null;
@@ -304,6 +311,8 @@
   // 分析是同步的重活（20MB 要 1.8 秒、深度扫描更久），放在 Worker 里页面才不会假死。
   let worker = null, workerDead = false, jobSeq = 0;
   const jobs = new Map();
+  let assetSeq = 0;
+  const assetIds = new WeakMap(), workerAssets = new Map();
 
   function coreSource() {
     const el = document.getElementById('core-src');
@@ -315,12 +324,33 @@
     try {
       // 函数没法结构化克隆（pcm.value），Worker 里先剔掉再回传，主线程按同样的规则重建
       const boot = [
+        'var assets=new Map();function cached(d){if(d.asset)assets.set(d.kind,{id:d.assetId,value:d.asset});',
+        'var a=assets.get(d.kind);if(!a||a.id!==d.assetId)throw new Error("工作数据已失效，请重试");return a.value;}',
         'function strip(o,d){if(!o||typeof o!=="object"||d>6)return o;',
         'if(ArrayBuffer.isView(o)||o instanceof ArrayBuffer)return o;',
         'for(var k in o){var v=o[k];if(typeof v==="function"){delete o[k];continue;}',
         'if(v&&typeof v==="object")strip(v,d+1);}return o;}',
-        'self.onmessage=function(e){var d=e.data;',
-        'try{var r=MDZ.analyze(d.bytes,d.name,d.opts);self.postMessage({id:d.id,ok:true,result:strip(r,0)});}',
+        'self.onmessage=async function(e){var d=e.data;',
+        'try{if(d.kind==="lsb"){var x=MDZ.extractSelectedBits(cached(d),d.options);',
+        'if(d.text)x.text=new Blob([new TextDecoder().decode(x.bytes)],{type:"text/plain;charset=utf-8"});',
+        'self.postMessage({id:d.id,ok:true,result:x},[x.bytes.buffer]);return;}',
+        'if(d.kind==="image-artifact"){var png=await MDZ.encodeImagePNG(d.image);',
+        'self.postMessage({id:d.id,ok:true,result:png},[png.buffer]);return;}',
+        'if(d.kind==="cipher"){var c=await MDZ.cipherApply(d.params);',
+        'self.postMessage({id:d.id,ok:true,result:c},c.bytes?[c.bytes.buffer]:[]);return;}',
+        'if(d.kind==="cipher-stats"){self.postMessage({id:d.id,ok:true,result:MDZ.letterStatistics(d.text)});return;}',
+        'if(d.kind==="brute-codec"){var flag=MDZ.getFlagFormat();MDZ.setFlagFormat(d.flagFormat);',
+        'try{self.postMessage({id:d.id,ok:true,result:MDZ.bruteDecode(d.text)});}finally{MDZ.setFlagFormat(flag);}return;}',
+        'if(d.kind==="audio-spectrum"){var pcm=cached(d);pcm.value=pcm.value||MDZ.audioPCMValue(pcm);',
+        'var sp=MDZ.spectrogramPixels(MDZ.spectrogram(pcm,{fftSize:d.fftSize}));',
+        'if(d.wave)sp.wave=MDZ.waveform(pcm,1200);self.postMessage({id:d.id,ok:true,result:sp},[sp.pixels.buffer]);return;}',
+        'if(d.kind==="hex-search"){var b=cached(d);var pos=MDZ.findByteSequence(b,d.needle,d.start);',
+        'var wrapped=pos<0&&d.start>0;if(wrapped)pos=MDZ.findByteSequence(b,d.needle,0,Math.min(b.length,d.start+d.needle.length-1));',
+        'self.postMessage({id:d.id,ok:true,result:{pos:pos,wrapped:wrapped}});return;}',
+        'var r=strip(MDZ.analyze(d.bytes,d.name,d.opts),0);',
+        'if(d.kind==="branch"){var size=MDZ.analysisCacheSize(r,d.limit);',
+        'if(size<0)throw new Error("分支结果超过会话缓存上限");r={data:r,size:size};}',
+        'self.postMessage({id:d.id,ok:true,result:r});}',
         'catch(err){self.postMessage({id:d.id,ok:false,error:String(err&&err.message||err)});}};'
       ].join('');
       const url = URL.createObjectURL(new Blob([coreSource(), '\n;\n', boot], { type: 'text/javascript' }));
@@ -330,11 +360,13 @@
         const job = jobs.get(d.id);
         if (!job) return;
         jobs.delete(d.id);
+        clearTimeout(job.timer);
         if (d.ok) job.resolve(d.result); else job.reject(new Error(d.error || 'Worker 分析失败'));
       };
       worker.onerror = () => {
         workerDead = true;
         worker = null;
+        workerAssets.clear();
         globalThis.MDZ_DIAG = globalThis.MDZ_DIAG || {};
         globalThis.MDZ_DIAG.worker = 'dead';
         // Worker 异步建不起来（脚本加载/启动失败）时，在飞的任务当场用主线程补跑，
@@ -342,7 +374,8 @@
         const pending = Array.from(jobs.values());
         jobs.clear();
         for (const job of pending) {
-          try { job.resolve(M.analyze(job.bytes, job.name, job.opts)); }
+          clearTimeout(job.timer);
+          try { if (job.fallback) job.resolve(job.fallback()); else job.reject(new Error('Worker 未启动')); }
           catch (e) { job.reject(e); }
         }
       };
@@ -353,14 +386,22 @@
     return worker;
   }
 
-  function stopAnalysisJobs() {
-    analyzeSeq++;
+  function abortWorkerJobs(reason) {
     if (worker && jobs.size) {
       try { worker.terminate(); } catch (_) { /* ignore */ }
       worker = null;
+      workerAssets.clear();
     }
-    for (const job of jobs.values()) job.reject(new Error('已取消'));
+    for (const job of jobs.values()) {
+      clearTimeout(job.timer);
+      job.reject(new Error(reason));
+    }
     jobs.clear();
+  }
+
+  function stopAnalysisJobs() {
+    analyzeSeq++;
+    abortWorkerJobs('已取消');
   }
 
   function setAnalysisRunning(running) {
@@ -386,6 +427,40 @@
     setStatus('已取消');
   }
 
+  function submitWorker(worker, message, fallback, timeLimit) {
+    return new Promise((resolve, reject) => {
+      if (!worker) {
+        if (fallback) resolve(fallback()); else reject(new Error('当前浏览器无法启动 Worker'));
+        return;
+      }
+      const id = ++jobSeq;
+      const timer = timeLimit && setTimeout(() => abortWorkerJobs('处理超时，请缩小输入或降低扫描范围'), timeLimit);
+      jobs.set(id, { resolve, reject, fallback, timer });
+      try { worker.postMessage({ id, ...message }); }
+      catch (error) {
+        jobs.delete(id);
+        clearTimeout(timer);
+        if (fallback) resolve(fallback()); else reject(error);
+      }
+    });
+  }
+
+  function submitWithAsset(kind, source, prepare, message, timeLimit, fallback) {
+    const w = ensureWorker();
+    if (!w) return fallback ? Promise.resolve().then(fallback) : Promise.reject(new Error('当前浏览器无法启动 Worker'));
+    if (!assetIds.has(source)) assetIds.set(source, ++assetSeq);
+    const assetId = assetIds.get(source);
+    const payload = { ...message, kind, assetId };
+    if (workerAssets.get(kind) !== assetId) {
+      payload.asset = prepare(source);
+      workerAssets.set(kind, assetId);
+    }
+    return submitWorker(w, payload, fallback, timeLimit).catch(error => {
+      if (workerAssets.get(kind) === assetId) workerAssets.delete(kind);
+      throw error;
+    });
+  }
+
   function analyzeAsync(bytes, name, opts) {
     const w = ensureWorker();
     // 模板在派发时固化：之后改设置不会串到这一轮，Worker 和主线程路径拿到同一份
@@ -393,23 +468,12 @@
     // 给冒烟测试看的：Worker 到底有没有真的跑起来
     globalThis.MDZ_DIAG = globalThis.MDZ_DIAG || {};
     globalThis.MDZ_DIAG.worker = w ? 'on' : 'off';
-    if (!w) return Promise.resolve(M.analyze(bytes, name, o));
-    return new Promise((resolve, reject) => {
-      const id = ++jobSeq;
-      jobs.set(id, { resolve, reject, bytes, name, opts: o });
-      try {
-        w.postMessage({ id, bytes, name, opts: o });
-      } catch (e) {
-        jobs.delete(id);
-        resolve(M.analyze(bytes, name, o));    // 传不过去就退回主线程
-      }
-    }).then((r) => {
-      // Worker 回来后 pcm.value 已被剔掉，这里补回来（和主线程同一套规则）
-      if (r && r.audio && r.audio.pcm && !r.audio.pcm.value && M.audioPCMValue) {
-        r.audio.pcm.value = M.audioPCMValue(r.audio.pcm);
-      }
-      return r;
-    });
+    return submitWorker(w, { bytes, name, opts: o }, () => M.analyze(bytes, name, o)).then(restorePCM);
+  }
+
+  function restorePCM(r) {
+    if (r?.audio?.pcm && !r.audio.pcm.value) r.audio.pcm.value = M.audioPCMValue(r.audio.pcm);
+    return r;
   }
 
   // 把修复副本直接放回分析台，省去「下载 → 再拖进来」一步
@@ -417,6 +481,10 @@
     if (!bytes || !bytes.length) return;
     const b = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
     const label = name || 'fixed.bin';
+    if (state.activeBranch || (state.items.length === 1 && state.branches.length)) {
+      openBranch(b, label, activeAnalysis());
+      return;
+    }
     // 批量进行中：副本作为派生项追加到队尾，原队列和原批量报告都保留
     if (state.items.length > 1) {
       const item = { file: { name: label, size: b.length }, derived: true, name: label, bytes: b, result: null, status: '待分析', error: null };
@@ -467,7 +535,8 @@
   }
 
   function runCurrentAnalysis() {
-    if (state.items.length > 1) runBatchAnalysis();
+    if (state.activeBranch) runBranchAnalysis(state.activeBranch);
+    else if (state.items.length > 1) runBatchAnalysis();
     else runAnalysis();
   }
 
@@ -659,6 +728,12 @@
     const it = state.items[i];
     if (!it || !it.result) return;
     state.activeIdx = i;
+    state.activeBranch = null;
+    showAnalysisItem(it);
+    renderBatch();
+  }
+
+  function showAnalysisItem(it) {
     state.result = it.result;
     state.bytes = it.bytes;
     state.file = it.file;
@@ -668,6 +743,7 @@
     $$('#filters .chip').forEach(x => x.classList.toggle('on', x.dataset.layer === 'all'));
     $('#filters').style.display = '';
     $('#report').disabled = false;
+    if (state.items.length === 1) $('#fileinfo').innerHTML = `<b>${esc(it.name)}</b><br>${fmtSize(it.bytes.length)}`;
     let rendered = true;
     try {
       render(it.result);
@@ -676,19 +752,114 @@
       $('#result').style.display = 'none';
       setStatus('<span style="color:var(--danger)">结果渲染失败：' + esc(e && e.message || e) + '</span>');
     }
-    renderBatch();
     if (rendered) setStatus(`查看：${esc(it.name)} · ${it.result.findings.length} 条发现 · ${it.result.stats.elapsed} ms`);
+  }
+
+  function activeAnalysis() {
+    return state.activeBranch || state.items[state.activeIdx] || state.items[0];
+  }
+
+  function showBranchItem(it) {
+    if (it.parent) {
+      state.activeBranch = it;
+      showAnalysisItem(it);
+    } else {
+      activate(state.items.indexOf(it));
+    }
+  }
+
+  function branchError(message) {
+    setStatus(`<span style="color:var(--danger)">${esc(message)}</span>`);
+  }
+
+  function openBranch(bytes, name, parent, source) {
+    if (state.busy || !parent?.result) return;
+    if (!bytes?.length || bytes.length > MAX_BRANCH_INPUT) return branchError('分支需有数据，且文件不能超过 32 MiB');
+    const existing = source && branchBySource.get(source);
+    if (existing?.parent === parent) { showBranchItem(existing); return; }
+    const depth = (parent.depth || 0) + 1;
+    if (depth > MAX_BRANCH_DEPTH || state.branches.length >= MAX_BRANCHES) return branchError('已到会话的分支数量或深度上限');
+    runBranchAnalysis({ bytes, file: { name }, name, parent, depth, cacheSize: 0, result: null }, source);
+  }
+
+  async function runBranchAnalysis(item, source) {
+    applyFlagFormat();
+    const my = ++analyzeSeq;
+    const start = activeAnalysis();
+    const remaining = BRANCH_CACHE_BYTES - state.branches.reduce((sum, it) => sum + it.cacheSize, 0) + item.cacheSize;
+    if (remaining <= item.bytes.length) {
+      setAnalysisRunning(false);
+      branchError('分支缓存已满，重新打开原文件可开启新会话');
+      return;
+    }
+    const opts = { deep: $('#deep').checked, maxScanPixels: parseInt($('#maxpx').value, 10) || 6000000, flagFormat: M.getFlagFormat() };
+    setAnalysisRunning(true);
+    setStatus(`<span class="spinner"></span>分析分支 ${esc(item.name)}…`);
+    try {
+      const limit = remaining - item.bytes.length;
+      const fallback = () => {
+        const data = M.analyze(item.bytes, item.name, opts);
+        const size = M.analysisCacheSize(data, limit);
+        if (size < 0) throw new Error('分支结果超过会话缓存上限');
+        return { data, size };
+      };
+      const result = await submitWorker(ensureWorker(), { kind: 'branch', bytes: item.bytes, name: item.name, opts, limit }, fallback, 20000);
+      if (my !== analyzeSeq) return;
+      item.cacheSize = result.size + item.bytes.length;
+      if (!item.result) state.branches.push(item);
+      item.result = restorePCM(result.data);
+      if (source) branchBySource.set(source, item);
+      if (activeAnalysis() === start) showBranchItem(item);
+      else setStatus(`分支完成：${esc(item.name)}`);
+      renderBranches();
+    } catch (e) {
+      if (my === analyzeSeq) branchError('分支分析失败：' + (e.message || e));
+    } finally {
+      if (my === analyzeSeq) setAnalysisRunning(false);
+    }
+  }
+
+  function branchItems() {
+    return state.items.concat(state.branches).filter(it => it.result);
+  }
+
+  function renderBranches() {
+    const box = $('#branch-graph');
+    if (!box) return;
+    const items = branchItems();
+    const children = new Map();
+    items.forEach((it, index) => {
+      const parent = it.parent || null;
+      if (!children.has(parent)) children.set(parent, []);
+      children.get(parent).push({ it, index });
+    });
+    const active = activeAnalysis();
+    const draw = entries => `<ul>${entries.map(({ it, index }) => `<li>
+      <button class="branch-item" type="button" data-branch-index="${index}" ${it === active ? 'aria-current="true"' : ''}>
+        <b>${esc(it.name)}</b><small>${esc(it.result.type?.format || 'unknown')} · ${fmtSize(it.bytes.length)}</small>
+      </button>${children.has(it) ? draw(children.get(it)) : ''}</li>`).join('')}</ul>`;
+    box.innerHTML = items.length ? draw(children.get(null) || []) : '<p class="cp-note">打开文件并分析产物后，分支会显示在这里。</p>';
+  }
+
+  function renderBranchNavigation() {
+    if (!state.branches.length) return '';
+    return `<nav class="branch-nav" aria-label="分析分支">
+      ${state.activeBranch?.parent ? `<button type="button" class="mini" id="branch-parent">返回 ${esc(state.activeBranch.parent.name)}</button>` : ''}
+      <button type="button" class="mini" id="open-branches">查看分析分支</button>
+    </nav>`;
   }
 
   // ---------- 渲染 ----------
   function render(r) {
+    $('.lsb-dialog[open]')?.close();
+    $('.hex-dialog[open]')?.close();
     for (const u of state.urls) { try { URL.revokeObjectURL(u); } catch (_) { /* ignore */ } }
     state.urls = [];
     const st = $('#selftest'); if (st) st.style.display = 'none';
     $('#empty').style.display = 'none';
     const root = $('#result');
     root.style.display = '';
-    root.innerHTML = renderSummary(r) + renderRepair(r) + renderFormatPanels(r) + renderTree(r) + renderAudio(r) + renderPCAP(r) + renderFindings(r) + renderArtifacts(r) + renderViewer(r) + renderDiff() + renderTools();
+    root.innerHTML = renderBranchNavigation() + renderSummary(r) + renderRepair(r) + renderFormatPanels(r) + renderTree(r) + renderAudio(r) + renderPCAP(r) + renderFindings(r) + renderArtifacts(r) + renderViewer(r) + renderDiff() + renderTools();
     bindResultEvents(++renderSeq);
     applyFilter();
     pvShowResult(r);
@@ -702,6 +873,7 @@
     return `
       <div class="summary">
         <h2>${esc(r.name)} <span class="badge">${esc(t.format || '未知')}</span>${mism}</h2>
+        ${state.bytes?.length ? '<button class="mini hex-launch" id="open-hex" type="button">Hex 查看器</button>' : ''}
         <div class="kv">
           <div class="k">大小</div><div class="v">${r.size} 字节（${fmtSize(r.size)}）</div>
           <div class="k">SHA-256</div><div class="v">${esc(r.sha256)}</div>
@@ -1011,6 +1183,16 @@
           <button class="mini" id="a-redraw">重绘</button><button class="mini" id="a-spec-dl">下载频谱 PNG</button><span id="a-spec-note" class="mono" style="margin-left:auto"></span>
         </div><canvas id="a-wave" class="wave" width="1200" height="120"></canvas>
         <canvas id="a-spec" class="spec" width="1" height="1"></canvas>` : '<div class="cp-note">当前格式只解析元数据，不做波形/频谱。</div>'}
+        ${a.pcm?.channels === 2 ? `<details id="xy-panel" class="xy-panel"><summary>XY 示波器</summary>
+          <div class="row">
+            <label>起点（秒） <input id="xy-start" type="number" min="0" step="0.01" value="0"></label>
+            <label>时间窗 <select id="xy-window"><option value="0">剩余时长</option><option value="0.1">0.1 秒</option><option value="0.5">0.5 秒</option><option value="1">1 秒</option><option value="5">5 秒</option></select></label>
+            <label>增益 <select id="xy-gain"><option>1</option><option>2</option><option>4</option><option>8</option></select></label>
+            <button class="mini" id="xy-dl" type="button" disabled>下载 PNG</button>
+          </div>
+          <canvas id="xy-canvas" width="480" height="480" aria-label="左声道 X、右声道 Y 示波器"></canvas>
+          <div class="codecnote" id="xy-note" role="status"></div>
+        </details>` : ''}
       </div></div>`;
     }
     if (a.format === 'MP3') {
@@ -1088,7 +1270,9 @@
     }
     const items = r.findings.map((f, i) => {
       const cls = f.confidence >= 0.85 ? 'hi' : f.confidence >= 0.5 ? 'mid' : '';
-      const off = f.offset === null || f.offset === undefined ? '' : `<span>偏移 <code>0x${f.offset.toString(16)}</code></span>`;
+      const label = f.offset == null ? '' : '0x' + f.offset.toString(16);
+      const link = Number.isSafeInteger(f.offset) && f.offset >= 0 && !f.depth && (!f.file || f.file === r.name) && f.offset < state.bytes?.length;
+      const off = !label ? '' : `<span>偏移 ${link ? `<button class="mini hex-offset" type="button" data-hex-offset="${f.offset}">${label}</button>` : `<code>${esc(label)}</code>`}</span>`;
       const decl = f.declared ? `<span>声明 <code>${esc(f.declared)}</code></span>` : '';
       const act = f.actual ? `<span>实际 <code>${esc(f.actual)}</code></span>` : '';
       const file = f.file && f.depth ? `<span>来源 <code>${esc(f.file)}</code></span>` : '';
@@ -1120,13 +1304,16 @@
       if (a.image) thumb = `<canvas data-art="${i}" width="1" height="1"></canvas>`;
       else if (a.bytes && isImageBytes(a.bytes)) thumb = `<img data-art="${i}" alt="">`;
       const alt = a.bytes ? M.alternateName(a.name, a.bytes) : '';
+      const actionable = a.bytes?.length || a.image;
       return `<div class="art">
         <div class="thumb">${thumb}</div>
         <div class="body">
           <div class="n">${esc(a.name)}</div>
           <div class="m">${a.bytes ? fmtSize(a.bytes.length) : ''} ${esc(a.note || '')}</div>
           <div class="actions" style="margin-top:6px">
-            ${a.bytes ? `<button class="mini" data-adl="${i}">下载</button>` : ''}
+            ${actionable ? `<button class="mini" data-adl="${i}">下载</button>
+              <button class="mini" data-adl="${i}" data-art-action="analyze">直接分析</button>
+              <button class="mini" data-adl="${i}" data-art-action="both">下载并分析</button>` : ''}
             ${alt ? `<button class="mini" data-adl="${i}" data-adl-as="${esc(alt)}">另存 .${esc(alt.split('.').pop())}</button>` : ''}
           </div>
         </div>
@@ -1135,9 +1322,314 @@
     return `<div class="section"><h3>产物 · ${r.artifacts.length}</h3><div class="artifacts">${cards}</div></div>`;
   }
 
+  async function actOnArtifact(artifact, action, alternate) {
+    if (state.busy || !artifact) return;
+    const parent = activeAnalysis();
+    let bytes = artifact.bytes;
+    let name = alternate || artifact.name || 'artifact.bin';
+    const cached = branchBySource.get(artifact);
+    if (cached?.parent === parent && action === 'analyze') { showBranchItem(cached); return; }
+    if (artifact.image && (!bytes?.length || (action !== 'download' && !isImageBytes(bytes)))) {
+      name = /\.png$/i.test(name) ? name : name + '.png';
+      const { width, height, channels } = artifact.image;
+      if (width * height > 4000000) return branchError('图片产物超过 400 万像素，无法导出');
+      const my = ++analyzeSeq;
+      setAnalysisRunning(true);
+      setStatus(`<span class="spinner"></span>正在生成 ${esc(name)}…`);
+      try {
+        bytes = cached?.bytes || await submitWorker(ensureWorker(), { kind: 'image-artifact', image: { width, height, channels } }, () => M.encodeImagePNG({ width, height, channels }), 12000);
+        if (my !== analyzeSeq) return;
+        setStatus(`已生成 ${esc(name)}`);
+      } catch (e) {
+        if (my === analyzeSeq) branchError('图片导出失败：' + (e.message || e));
+        return;
+      } finally {
+        if (my === analyzeSeq) setAnalysisRunning(false);
+      }
+    }
+    if (!bytes?.length) return;
+    if (action !== 'analyze') dl(name, bytes);
+    if (action !== 'download') openBranch(bytes, name, parent, artifact);
+  }
+
   function isImageBytes(b) {
     if (!b || b.length < 4) return false;
     return (b[0] === 0x89 && b[1] === 0x50) || (b[0] === 0xFF && b[1] === 0xD8) || (b[0] === 0x47 && b[1] === 0x49) || (b[0] === 0x42 && b[1] === 0x4D);
+  }
+
+  function openHexViewer(startOffset = 0) {
+    const bytes = state.bytes, parent = activeAnalysis();
+    if (!bytes?.length || !parent?.result) return;
+    const pageSize = 256, columns = 16;
+    const offsetLabel = n => '0x' + n.toString(16);
+    const dialog = document.createElement('dialog');
+    dialog.className = 'hex-dialog';
+    dialog.setAttribute('aria-labelledby', 'hex-title');
+    dialog.innerHTML = `<header class="lsb-head"><h2 id="hex-title">Hex 查看器</h2><button class="mini" type="button" id="hex-close">关闭</button></header>
+      <p class="lsb-source mono">${esc(parent.name)} · ${fmtSize(bytes.length)}</p>
+      <div class="hex-controls">
+        <form id="hex-nav"><button type="button" class="mini" id="hex-prev" aria-label="前一页">‹</button>
+          <button type="button" class="mini" id="hex-next" aria-label="后一页">›</button>
+          <label>偏移 <input id="hex-go" type="text" maxlength="24" spellcheck="false" autofocus></label>
+          <button class="mini" type="submit">跳转</button></form>
+        <form id="hex-search"><select id="hex-mode" aria-label="搜索格式"><option>Hex</option><option>ASCII</option></select>
+          <input id="hex-query" type="search" maxlength="768" aria-label="搜索字节" placeholder="89 50 4e 47" spellcheck="false">
+          <button class="mini" type="submit" id="hex-find">查找下一个</button></form>
+      </div>
+      <div class="hex-scroll"><table class="hex-table" aria-label="文件字节"><thead><tr><th>偏移</th>
+        ${Array.from({ length: columns }, (_, i) => `<th scope="col">${i.toString(16).toUpperCase()}</th>`).join('')}
+        <th>ASCII</th></tr></thead><tbody id="hex-rows"></tbody></table></div>
+      <div class="hex-controls">
+        <label>起点 <input id="hex-start" type="text" maxlength="24" spellcheck="false"></label>
+        <label>终点（不含） <input id="hex-end" type="text" maxlength="24" spellcheck="false"></label>
+        <button class="mini" type="button" id="hex-save">下载选区</button>
+        <button class="mini" type="button" id="hex-branch">分析选区</button>
+        <span class="mono" id="hex-size"></span>
+      </div><p class="mono hex-status" id="hex-status" role="status"></p>`;
+    const q = id => $('#' + id, dialog);
+    const start = q('hex-start'), end = q('hex-end'), go = q('hex-go'), status = q('hex-status');
+    const rows = q('hex-rows'), find = q('hex-find'), mode = q('hex-mode'), query = q('hex-query');
+    const save = q('hex-save'), branch = q('hex-branch'), prev = q('hex-prev'), next = q('hex-next');
+    const gen = renderSeq;
+    let cursor = startOffset, anchor = startOffset, lastSearch = null;
+    const page = () => Math.floor(cursor / pageSize) * pageSize;
+    const range = () => {
+      const from = M.readByteOffset(start.value), to = M.readByteOffset(end.value);
+      return from !== null && to !== null && from < to && to <= bytes.length ? { from, to } : null;
+    };
+    function showRange() {
+      const selected = range();
+      const size = selected ? selected.to - selected.from : 0;
+      q('hex-size').textContent = size ? `选中 ${fmtSize(size)}` : '选区无效';
+      save.disabled = !selected;
+      branch.disabled = !selected || size > MAX_BRANCH_INPUT;
+      for (const cell of $$('[data-hex-byte]', rows)) {
+        const i = Number(cell.dataset.hexByte);
+        cell.classList.toggle('selected', !!selected && i >= selected.from && i < selected.to);
+        if (i === cursor) cell.setAttribute('aria-current', 'true');
+        else cell.removeAttribute('aria-current');
+      }
+    }
+    function select(from, to) {
+      start.value = offsetLabel(from);
+      end.value = offsetLabel(to);
+      showRange();
+    }
+    function display(offset) {
+      cursor = offset;
+      go.value = offsetLabel(offset);
+      const base = page();
+      const lines = [];
+      for (let i = base; i < Math.min(bytes.length, base + pageSize); i += columns) {
+        const part = bytes.subarray(i, i + columns);
+        const cells = Array.from(part, (b, j) => `<td><button type="button" data-hex-byte="${i + j}" tabindex="-1" title="${offsetLabel(i + j)}">${M.hex(b)}</button></td>`);
+        while (cells.length < columns) cells.push('<td></td>');
+        const printable = Array.from(part, b => b >= 32 && b <= 126 ? String.fromCharCode(b) : '·').join('');
+        lines.push(`<tr><th scope="row">${offsetLabel(i)}</th>${cells.join('')}<td class="hex-ascii">${esc(printable)}</td></tr>`);
+      }
+      rows.innerHTML = lines.join('');
+      prev.disabled = base === 0;
+      next.disabled = base + pageSize >= bytes.length;
+      showRange();
+    }
+    q('hex-close').addEventListener('click', () => dialog.close());
+    dialog.addEventListener('close', () => dialog.remove());
+    q('hex-nav').addEventListener('submit', e => {
+      e.preventDefault();
+      const offset = M.readByteOffset(go.value);
+      if (offset === null || offset >= bytes.length) { status.textContent = '请输入文件内的十进制或 0x 十六进制偏移。'; return; }
+      status.textContent = '';
+      lastSearch = null;
+      display(offset);
+    });
+    prev.addEventListener('click', () => { lastSearch = null; display(page() - pageSize); });
+    next.addEventListener('click', () => { lastSearch = null; display(page() + pageSize); });
+    rows.addEventListener('click', e => {
+      const cell = e.target.closest('[data-hex-byte]');
+      if (!cell) return;
+      cursor = Number(cell.dataset.hexByte);
+      go.value = offsetLabel(cursor);
+      if (!e.shiftKey) anchor = cursor;
+      select(Math.min(anchor, cursor), Math.max(anchor, cursor) + 1);
+      lastSearch = null;
+    });
+    start.addEventListener('input', showRange);
+    end.addEventListener('input', showRange);
+    const clearSearch = () => { lastSearch = null; status.textContent = ''; };
+    query.addEventListener('input', clearSearch);
+    mode.addEventListener('change', () => { clearSearch(); query.placeholder = mode.value === 'Hex' ? '89 50 4e 47' : 'PNG'; });
+    q('hex-search').addEventListener('submit', async e => {
+      e.preventDefault();
+      if (find.disabled) return;
+      const type = mode.value, value = query.value;
+      let needle;
+      if (type === 'Hex') {
+        const compact = value.replace(/\s/g, '');
+        if (!/^(?:[0-9a-f]{2}){1,256}$/i.test(compact)) { status.textContent = 'Hex 搜索请输入 1–256 个完整字节。'; return; }
+        needle = M.hexDecode(compact);
+      } else {
+        if (!/^[\x20-\x7e]{1,256}$/.test(value)) { status.textContent = 'ASCII 搜索请输入 1–256 个可打印字符。'; return; }
+        needle = new TextEncoder().encode(value);
+      }
+      if (bytes.length > M.MAX_BYTE_SEARCH) { status.textContent = '超过 64 MiB 搜索上限。可按偏移查看或切出一段后再搜索。'; return; }
+      const from = lastSearch?.type === type && lastSearch.value === value ? lastSearch.pos + 1 : cursor;
+      const previous = lastSearch?.type === type && lastSearch.value === value ? lastSearch.pos : null;
+      find.disabled = true;
+      status.textContent = '搜索中…';
+      try {
+        const { pos, wrapped } = await submitWithAsset('hex-search', bytes,
+          b => b.byteLength === b.buffer.byteLength ? b : b.slice(), { needle, start: from }, 8000, () => {
+            let at = M.findByteSequence(bytes, needle, from);
+            const didWrap = at < 0 && from > 0;
+            if (didWrap) at = M.findByteSequence(bytes, needle, 0, Math.min(bytes.length, from + needle.length - 1));
+            return { pos: at, wrapped: didWrap };
+          });
+        if (!dialog.open || gen !== renderSeq || query.value !== value || mode.value !== type) return;
+        if (pos < 0) { status.textContent = '未找到匹配字节。'; return; }
+        if (wrapped && pos === previous) { status.textContent = '没有更多匹配。'; return; }
+        lastSearch = { type, value, pos };
+        anchor = pos;
+        display(pos);
+        select(pos, pos + needle.length);
+        status.textContent = `匹配 ${offsetLabel(pos)}${wrapped ? '（已从文件开头续搜）' : ''}`;
+      } catch (error) {
+        if (dialog.open) status.textContent = error.message || String(error);
+      } finally {
+        find.disabled = false;
+      }
+    });
+    const cut = analyze => {
+      const selected = range();
+      if (!selected || gen !== renderSeq || (analyze && state.busy)) return;
+      const { from, to } = selected;
+      const name = `slice-${offsetLabel(from)}-${offsetLabel(to)}.bin`;
+      if (analyze && to - from <= MAX_BRANCH_INPUT) {
+        dialog.close();
+        openBranch(bytes.slice(from, to), name, parent);
+      } else if (!analyze && dl(name, bytes.subarray(from, to))) {
+        status.textContent = `已发起下载 ${name}`;
+      }
+    };
+    save.addEventListener('click', () => cut(false));
+    branch.addEventListener('click', () => cut(true));
+    select(cursor, cursor + 1);
+    display(cursor);
+    document.body.appendChild(dialog);
+    dialog.showModal();
+  }
+
+  function openLsbDialog(entry) {
+    const { image } = entry;
+    const keys = ['R', 'G', 'B', 'A'].filter(k => image.channels[k]);
+    const orders = ['RGB', 'RBG', 'GRB', 'GBR', 'BRG', 'BGR'];
+    const dialog = document.createElement('dialog');
+    dialog.className = 'lsb-dialog';
+    dialog.setAttribute('aria-labelledby', 'lsb-title');
+    const rows = keys.map(k => `<tr><th scope="row" class="lsb-ch-${k}">${k}</th>
+      <td><input type="checkbox" data-lsb-all="${k}" aria-label="${k} 通道全选"></td>
+      ${Array.from({ length: 8 }, (_, i) => `<td><input type="checkbox" data-lsb-channel="${k}" value="${7 - i}" aria-label="${k} bit ${7 - i}" ${k !== 'A' && i === 7 ? 'checked' : ''}></td>`).join('')}</tr>`).join('');
+    dialog.innerHTML = `<header class="lsb-head"><h2 id="lsb-title">LSB 组合提取</h2><button class="mini" type="button" data-lsb-close autofocus>关闭</button></header>
+      <p class="lsb-source mono">${esc(entry.name)} · ${image.width} × ${image.height}</p>
+      <form>
+        <fieldset class="lsb-controls" aria-label="提取参数">
+          <table class="lsb-bits"><thead><tr><th scope="col">通道</th><th scope="col">全选</th>
+            ${Array.from({ length: 8 }, (_, i) => `<th scope="col">${7 - i}</th>`).join('')}</tr></thead><tbody>${rows}</tbody></table>
+          <div class="lsb-options">
+            <label>读取方向 <select name="order"><option value="row">逐行</option><option value="col">逐列</option></select></label>
+            <label>字节打包 <select name="packing"><option value="msb">MSB 优先</option><option value="lsb">LSB 优先</option></select></label>
+            <label>RGB 顺序 <select name="channels">${orders.map(o => `<option>${o}</option>`).join('')}</select></label>
+            ${keys.includes('A') ? '<label>Alpha 位置 <select name="alpha"><option value="last">末尾</option><option value="first">开头</option></select></label>' : ''}
+            ${keys.some(k => image.channels[k] instanceof Uint16Array) ? '<label>16 位通道 <select name="byte"><option value="low">低字节</option><option value="high">高字节</option></select></label>' : ''}
+          </div>
+        </fieldset>
+        <div class="lsb-preview" aria-label="提取预览"><div><b>UTF-8</b><pre data-lsb-text>点击「预览」读取开头字节。</pre></div>
+          <div><b>Hex</b><pre data-lsb-hex></pre></div></div>
+        <div class="lsb-actions"><button class="btn mini" type="submit">预览</button>
+          <button class="mini" type="button" data-lsb-action="text">导出文本</button>
+          <button class="mini" type="button" data-lsb-action="binary">导出二进制</button>
+          <button class="mini" type="button" data-lsb-action="analyze">继续分析</button>
+          <span class="mono" role="status" data-lsb-status></span></div>
+      </form>`;
+    const form = $('form', dialog);
+    const status = $('[data-lsb-status]', dialog);
+    const text = $('[data-lsb-text]', dialog), hex = $('[data-lsb-hex]', dialog);
+    const close = $('[data-lsb-close]', dialog);
+    const bitControls = key => $$(`[data-lsb-channel="${key}"]`, dialog);
+    const allControls = $$('[data-lsb-all]', dialog);
+    const gen = renderSeq;
+    let busy = false;
+    close.addEventListener('click', () => dialog.close());
+    dialog.addEventListener('close', () => dialog.remove());
+    form.addEventListener('change', e => {
+      if (e.target.dataset.lsbAll) {
+        for (const bit of bitControls(e.target.dataset.lsbAll)) bit.checked = e.target.checked;
+      }
+      for (const all of allControls) {
+        const bits = bitControls(all.dataset.lsbAll);
+        const selected = bits.filter(b => b.checked).length;
+        all.checked = selected === bits.length;
+        all.indeterminate = selected > 0 && selected < bits.length;
+      }
+      text.textContent = '点击「预览」更新结果。';
+      hex.textContent = status.textContent = '';
+    });
+    const run = async action => {
+      if (busy || gen !== renderSeq) return;
+      if (action === 'analyze' && state.busy) { status.textContent = '请等当前分析结束。'; return; }
+      if (image.width * image.height > 8000000) { status.textContent = '图片超过 800 万像素。'; return; }
+      const params = new FormData(form);
+      let rgb = params.get('channels');
+      rgb = params.get('alpha') === 'first' ? 'A' + rgb : rgb + 'A';
+      const channels = Array.from(rgb).filter(k => keys.includes(k)).map(k => ({
+        key: k + (params.get('byte') === 'high' && image.channels[k] instanceof Uint16Array ? 'hi' : ''),
+        bits: bitControls(k).filter(b => b.checked).map(b => Number(b.value))
+      })).filter(c => c.bits.length);
+      if (!channels.length) { status.textContent = '至少勾选一个位平面。'; return; }
+      const preview = action === 'preview';
+      busy = true;
+      const controls = $$('fieldset, button', form);
+      controls.forEach(el => { el.disabled = true; });
+      status.textContent = '正在提取…';
+      try {
+        const options = { channels, order: params.get('order'), packing: params.get('packing'), preview };
+        const result = await submitWithAsset('lsb', image, ({ width, height, channels }) => ({ width, height, channels }),
+          { options, text: action === 'text' }, 12000, () => {
+            const out = M.extractSelectedBits(image, options);
+            if (action === 'text') out.text = new Blob([new TextDecoder().decode(out.bytes)], { type: 'text/plain;charset=utf-8' });
+            return out;
+          });
+        if (!dialog.open || gen !== renderSeq) return;
+        const { bytes, totalBytes } = result;
+        if (!bytes.length) { status.textContent = '所选位不足一个完整字节。'; return; }
+        const name = `lsb-${channels.map(c => `${c.key}${c.bits.join('')}`).join('-')}-${options.order}-${options.packing}`;
+        status.textContent = preview && bytes.length < totalBytes ? `前 ${fmtSize(bytes.length)} / ${fmtSize(totalBytes)}` : fmtSize(totalBytes);
+        if (preview) {
+          text.textContent = new TextDecoder().decode(bytes).replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, '·');
+          const lines = [];
+          for (let i = 0; i < bytes.length; i += 16) {
+            lines.push(`${i.toString(16).padStart(4, '0')}   ${Array.from(bytes.subarray(i, i + 16), b => b.toString(16).padStart(2, '0')).join(' ')}`);
+          }
+          hex.textContent = lines.join('\n');
+        } else if (action === 'analyze') {
+          dialog.close();
+          openBranch(bytes, name + '.bin', activeAnalysis());
+        } else if (action === 'text') {
+          dl(name + '.txt', result.text);
+        } else {
+          dl(name + '.bin', bytes);
+        }
+      } catch (e) {
+        if (dialog.open) status.textContent = e.message || String(e);
+      } finally {
+        busy = false;
+        controls.forEach(el => { el.disabled = false; });
+      }
+    };
+    form.addEventListener('submit', e => { e.preventDefault(); run('preview'); });
+    for (const button of $$('[data-lsb-action]', dialog)) button.addEventListener('click', () => run(button.dataset.lsbAction));
+    form.dispatchEvent(new Event('change'));
+    document.body.appendChild(dialog);
+    dialog.showModal();
   }
 
   function renderViewer(r) {
@@ -1151,7 +1643,9 @@
           <span>通道</span><select id="v-ch"></select>
           <span>位</span><select id="v-bit"></select>
           <label class="opt"><input type="checkbox" id="v-inv"> 反色</label>
+          <label class="opt"><input type="checkbox" id="v-rgb-opaque"> RGB（忽略透明度）</label>
           <button class="mini" id="v-ref">重绘</button>
+          <button class="mini" id="v-lsb">选择组合</button>
         </div>
         <div class="row" style="margin-top:8px">
           <button class="mini" id="v-zout">−</button><span id="v-zoom" class="mono">100%</span><button class="mini" id="v-zin">+</button>
@@ -1489,24 +1983,7 @@
     }
   }
 
-  function heatColor(t) {
-    t = Math.max(0, Math.min(1, t));
-    const stops = [
-      [0, [16, 37, 43]], [0.25, [31, 79, 90]], [0.5, [63, 138, 138]],
-      [0.75, [209, 138, 106]], [1, [255, 233, 201]]
-    ];
-    for (let i = 1; i < stops.length; i++) {
-      if (t <= stops[i][0]) {
-        const p = stops[i - 1], q = stops[i];
-        const k = (t - p[0]) / (q[0] - p[0] || 1);
-        return [0, 1, 2].map(j => Math.round(p[1][j] + (q[1][j] - p[1][j]) * k));
-      }
-    }
-    return stops[stops.length - 1][1];
-  }
-
-  function drawWaveform(canvas, pcm) {
-    const wf = M.waveform(pcm, 1200);
+  function drawWaveform(canvas, wf) {
     const W = Math.max(16, wf.count), H = 120;
     canvas.width = W; canvas.height = H;
     const ctx = canvas.getContext('2d');
@@ -1522,34 +1999,6 @@
       ctx.moveTo(x + 0.5, y1); ctx.lineTo(x + 0.5, y2);
     }
     ctx.stroke();
-  }
-
-  function drawSpectrogram(canvas, sp) {
-    if (!sp || !sp.width || !sp.height) {
-      canvas.width = 1; canvas.height = 1;
-      return { peak: 0, width: 0, height: 0 };
-    }
-    const W = sp.width, H = sp.height;
-    canvas.width = W; canvas.height = H;
-    const ctx = canvas.getContext('2d');
-    const img = ctx.createImageData(W, H);
-    const span = Math.max(1, sp.maxDb - sp.minDb);
-    let best = -Infinity, bestK = 0;
-    const sums = new Float64Array(H);
-    for (let f = 0; f < W; f++) {
-      for (let k = 0; k < H; k++) {
-        const db = sp.data[f * H + k];
-        sums[k] += db;
-        const t = (db - sp.minDb) / span;
-        const c = heatColor(t);
-        const y = H - 1 - k;
-        const p = (y * W + f) * 4;
-        img.data[p] = c[0]; img.data[p + 1] = c[1]; img.data[p + 2] = c[2]; img.data[p + 3] = 255;
-      }
-    }
-    for (let k = 0; k < H; k++) if (sums[k] > best) { best = sums[k]; bestK = k; }
-    ctx.putImageData(img, 0, 0);
-    return { peak: bestK * sp.sampleRate / sp.fftSize, width: W, height: H };
   }
 
   // MP3 的 PCM 交给浏览器解（AudioContext 原生支持 MP3），解出来复用 WAV 的波形/频谱
@@ -1572,10 +2021,45 @@
     }).catch(() => null).finally(() => { try { ctx.close(); } catch (e) { /* ignore */ } });
   }
 
+  function bindStereoXY(pcm, gen) {
+    const panel = $('#xy-panel');
+    if (!panel || !pcm) return;
+    const canvas = $('#xy-canvas'), note = $('#xy-note'), download = $('#xy-dl');
+    const start = $('#xy-start'), windowLength = $('#xy-window'), gain = $('#xy-gain');
+    const draw = () => {
+      if (!panel.open || gen !== renderSeq) return;
+      const sample = M.stereoXY(pcm, Number(start.value), Number(windowLength.value));
+      const ctx = canvas.getContext('2d');
+      const size = canvas.width, mid = size / 2;
+      ctx.fillStyle = '#17252a';
+      ctx.fillRect(0, 0, size, size);
+      ctx.strokeStyle = '#476169';
+      ctx.beginPath();
+      ctx.moveTo(0, mid + 0.5); ctx.lineTo(size, mid + 0.5);
+      ctx.moveTo(mid + 0.5, 0); ctx.lineTo(mid + 0.5, size);
+      ctx.stroke();
+      const n = sample ? sample.points.length / 2 : 0;
+      download.disabled = !n;
+      if (!n) { note.textContent = '这个时间范围内没有可画的双声道采样。'; return; }
+      const scale = (mid - 5) * Number(gain.value);
+      ctx.fillStyle = '#9bddcd';
+      for (let i = 0; i < sample.points.length; i += 2) {
+        ctx.fillRect(mid + sample.points[i] * scale, mid - sample.points[i + 1] * scale, 1.5, 1.5);
+      }
+      note.textContent = `X 左声道 · Y 右声道 · ${n} 点${sample.sampled ? '（均匀抽样）' : ''} · ${(sample.totalFrames / sample.sampleRate).toFixed(2)} 秒`;
+    };
+    panel.addEventListener('toggle', draw);
+    for (const input of [start, windowLength, gain]) input.addEventListener('change', draw);
+    download.addEventListener('click', () => {
+      if (gen === renderSeq) dlCanvas(canvas, (state.file?.name || 'audio').replace(/\.[^.]+$/, '') + '-xy.png');
+    });
+  }
+
   function bindAudio(gen) {
     const r = state.result;
     if (!r || !r.audio) return;
     const a = r.audio;
+    bindStereoXY(a.pcm, gen);
     const play = $('#a-play');
     if (play && state.bytes) {
       try {
@@ -1584,41 +2068,7 @@
         play.src = u;
       } catch (_) { /* ignore */ }
     }
-    const paintAudio = (pcm) => {
-    const wave = $('#a-wave');
-    if (wave && pcm) {
-      try { drawWaveform(wave, pcm); } catch (_) { /* ignore */ }
-    }
-    const spec = $('#a-spec'), sel = $('#a-fft'), note = $('#a-spec-note');
-    if (spec) {
-      const draw = () => {
-        if (gen !== renderSeq) return;
-        try {
-          const sp = M.spectrogram(a.pcm, { fftSize: parseInt(sel.value, 10) || 1024 });
-          const info = drawSpectrogram(spec, sp);
-          if (note) note.textContent = info.width ? `${info.width}×${info.height} · 峰值 ~${Math.round(info.peak)} Hz` : '样本不足';
-        } catch (e) {
-          if (note) note.textContent = '频谱失败：' + (e && e.message || e);
-        }
-      };
-      sel.addEventListener('change', draw);
-      const redraw = $('#a-redraw');
-      if (redraw) redraw.addEventListener('click', draw);
-      const specDl = $('#a-spec-dl');
-      if (specDl) specDl.addEventListener('click', () => {
-        if (gen !== renderSeq) return;
-        try {
-          const sp = M.spectrogram(a.pcm, { fftSize: parseInt(sel.value, 10) || 1024 });
-          const tmp = document.createElement('canvas');
-          drawSpectrogram(tmp, sp);
-          if (!tmp.width) { setStatus('样本不足，无法导出频谱'); return; }
-          dlCanvas(tmp, (state.file ? state.file.name.replace(/\.[^.]+$/, '') : 'audio') + '-spectrum.png');
-          setStatus(`已导出频谱 ${tmp.width}×${tmp.height}`);
-        } catch (e) { setStatus('<span style="color:var(--danger)">频谱导出失败：' + esc(e && e.message || e) + '</span>'); }
-      });
-      draw();
-    }
-    };
+    const paintAudio = pcm => bindSpectrum(pcm, gen);
     if (a.pcm) paintAudio(a.pcm);
     else if (a.format === 'MP3' && state.bytes) {
       const note0 = $('#a-spec-note');
@@ -1631,9 +2081,74 @@
     }
   }
 
+  function bindSpectrum(pcm, gen) {
+    const wave = $('#a-wave'), canvas = $('#a-spec'), fft = $('#a-fft'), note = $('#a-spec-note'), save = $('#a-spec-dl');
+    if (!canvas) return;
+    // 保留一个工作副本，宽声道音频按总样本数限制内存。
+    const frames = Math.min(pcm.frames, Math.floor(16000000 / pcm.channels));
+    const prepare = ({ channels, sampleRate, format, bits, raw }) => ({
+      channels, sampleRate, format, bits, frames,
+      raw: raw.map(a => a.length === frames && a.byteLength === a.buffer.byteLength ? a : a.slice(0, frames))
+    });
+    let request = 0, working = false, waveReady = false;
+    const draw = async () => {
+      if (gen !== renderSeq) return;
+      request++;
+      if (working) return;
+      working = true;
+      save.disabled = true;
+      note.textContent = '计算频谱中…';
+      try {
+        while (gen === renderSeq) {
+          const seq = request;
+          const result = await submitWithAsset('audio-spectrum', pcm, prepare, { fftSize: Number(fft.value), wave: !waveReady }, 15000, () => {
+            const prepared = prepare(pcm);
+            prepared.value = M.audioPCMValue(prepared);
+            const sp = M.spectrogramPixels(M.spectrogram(prepared, { fftSize: Number(fft.value) }));
+            if (!waveReady) sp.wave = M.waveform(prepared, 1200);
+            return sp;
+          });
+          if (gen !== renderSeq) return;
+          if (result.wave && wave) { drawWaveform(wave, result.wave); waveReady = true; }
+          if (seq !== request) continue;
+          const { width, height, pixels, peak } = result;
+          canvas.width = width || 1;
+          canvas.height = height || 1;
+          if (width && height) canvas.getContext('2d').putImageData(new ImageData(pixels, width, height), 0, 0);
+          save.disabled = !(width && height);
+          note.textContent = width ? `${width}×${height} · 峰值 ~${Math.round(peak)} Hz` +
+            (frames < pcm.frames ? ` · 前 ${(frames / pcm.sampleRate).toFixed(1)} 秒` : '') : '样本不足';
+          break;
+        }
+      } catch (e) {
+        if (gen === renderSeq) note.textContent = '频谱失败：' + (e.message || e);
+      } finally {
+        working = false;
+      }
+    };
+    fft.addEventListener('change', draw);
+    $('#a-redraw').addEventListener('click', draw);
+    save.addEventListener('click', () => {
+      if (gen !== renderSeq || save.disabled) return;
+      dlCanvas(canvas, (state.file?.name || 'audio').replace(/\.[^.]+$/, '') + '-spectrum.png');
+    });
+    draw();
+  }
+
   function bindResultEvents(gen) {
     const r = state.result;
     if (!r) return;
+    $('#open-hex')?.addEventListener('click', () => { if (gen === renderSeq) openHexViewer(); });
+    for (const b of $$('[data-hex-offset]')) b.addEventListener('click', () => {
+      if (gen === renderSeq) openHexViewer(Number(b.dataset.hexOffset));
+    });
+    $('#branch-parent')?.addEventListener('click', () => {
+      if (state.activeBranch?.parent && !state.busy) showBranchItem(state.activeBranch.parent);
+    });
+    $('#open-branches')?.addEventListener('click', () => {
+      $('#viewtabs [data-view="nodes"]').click();
+      $('#branch-panel').open = true;
+    });
     $$('[data-dl]').forEach(b => b.addEventListener('click', () => {
       if (state.busy || gen !== renderSeq) return;
       const f = r.findings[parseInt(b.dataset.dl, 10)];
@@ -1652,8 +2167,7 @@
     $$('[data-adl]').forEach(b => b.addEventListener('click', () => {
       if (state.busy || gen !== renderSeq) return;
       const a = r.artifacts[parseInt(b.dataset.adl, 10)];
-      if (!a || !a.bytes) return;
-      dl(b.dataset.adlAs || a.name || 'artifact.bin', a.bytes);
+      actOnArtifact(a, b.dataset.artAction || 'download', b.dataset.adlAs);
     }));
     // PNG 修复
     $$('[data-fix-crc]').forEach(b => b.addEventListener('click', () => {
@@ -1887,12 +2401,12 @@
     // 位平面：缩放 / 平移 / 像素读数
     const selImg = $('#v-img');
     if (selImg) {
-      const selCh = $('#v-ch'), selBit = $('#v-bit'), inv = $('#v-inv'), cv = $('#v-canvas');
+      const selCh = $('#v-ch'), selBit = $('#v-bit'), inv = $('#v-inv'), opaque = $('#v-rgb-opaque'), cv = $('#v-canvas');
       const vp = $('#v-vp'), zoomLabel = $('#v-zoom'), pxLabel = $('#v-px');
       let zoom = 1;
       function imagesNow() {
         const rr = state.result;
-        return (rr && rr.images ? rr.images : []).filter(x => x.image && x.image.channels);
+        return (rr?.images || []).filter(x => x.image && x.image.channels && x.image.width > 0 && x.image.height > 0);
       }
       function fillChannels() {
         if (gen !== renderSeq) return;
@@ -1917,7 +2431,8 @@
         if (gen !== renderSeq) return;
         const im = imagesNow()[parseInt(selImg.value, 10)];
         if (!im) return;
-        const R = M.renderPlane(im.image, selCh.value || 'R', parseInt(selBit.value, 10) || 0, { invert: inv.checked });
+        const R = opaque.checked ? M.renderImage(im.image, 1600, { ignoreAlpha: true })
+          : M.renderPlane(im.image, selCh.value || 'R', parseInt(selBit.value, 10) || 0, { invert: inv.checked });
         if (!R) return;
         cv.width = R.width; cv.height = R.height;
         cv.getContext('2d').putImageData(new ImageData(R.data, R.width, R.height), 0, 0);
@@ -1929,7 +2444,16 @@
       selCh.addEventListener('change', () => redraw(false));
       selBit.addEventListener('change', () => redraw(false));
       inv.addEventListener('change', () => redraw(false));
+      opaque.addEventListener('change', () => {
+        for (const input of [selCh, selBit, inv]) input.disabled = opaque.checked;
+        redraw(true);
+      });
       $('#v-ref').addEventListener('click', () => redraw(false));
+      $('#v-lsb').addEventListener('click', () => {
+        if (gen !== renderSeq) return;
+        const entry = imagesNow()[Number(selImg.value)];
+        if (entry) openLsbDialog(entry);
+      });
       $('#v-zin').addEventListener('click', () => { if (gen === renderSeq) { zoom = Math.min(16, zoom * 1.5); applyZoom(); } });
       $('#v-zout').addEventListener('click', () => { if (gen === renderSeq) { zoom = Math.max(0.05, zoom / 1.5); applyZoom(); } });
       $('#v-fit').addEventListener('click', () => { if (gen === renderSeq) { zoom = fitZoom(); applyZoom(); } });
@@ -1949,6 +2473,11 @@
         const x = Math.floor((e.clientX - rect.left) / rect.width * im.image.width);
         const y = Math.floor((e.clientY - rect.top) / rect.height * im.image.height);
         if (x < 0 || y < 0 || x >= im.image.width || y >= im.image.height) { pxLabel.textContent = ''; return; }
+        if (opaque.checked) {
+          const index = y * im.image.width + x;
+          pxLabel.textContent = `(${x}, ${y}) · ${['R', 'G', 'B', 'A'].map(k => `${k}=${im.image.channels[k]?.[index] ?? '—'}`).join(' · ')}`;
+          return;
+        }
         const chans = im.image._chans || (im.image._chans = M.channelBytes(im.image));
         const arr = chans[selCh.value];
         const v = arr ? arr[y * im.image.width + x] : '?';
@@ -2041,6 +2570,16 @@
     check('b64encode("abc")', M.b64encode(new TextEncoder().encode('abc')) === 'YWJj');
     check('companion 只允许回环地址', M.companionUrlAllowed('http://127.0.0.1:8765') && M.companionUrlAllowed('http://localhost:1') && !M.companionUrlAllowed('http://example.com'));
     check('手动命令含 zsteg', M.manualCommands().some(x => x.cmd.indexOf('zsteg -a') >= 0));
+    check('Hex 搜索可以从偏移查重叠匹配', M.findByteSequence(Uint8Array.of(1, 2, 1, 2, 1), Uint8Array.of(1, 2, 1), 1) === 2);
+    check('字母统计重合指数', M.letterStatistics('AAAB!').index === 0.5);
+    {
+      const rgb = { width: 2, height: 2, channels: { R: Uint8Array.of(1, 0, 1, 0), G: Uint8Array.of(5, 4, 1, 0), A: new Uint8Array(4) } };
+      const bits = M.extractSelectedBits(rgb, { channels: [{ key: 'G', bits: [2, 0] }, { key: 'R', bits: [0] }], order: 'col', packing: 'msb' });
+      check('LSB 组合支持分通道选位和逐列', bits.bytes[0] === 0xee);
+      check('透明像素 RGB 预览', M.renderImage(rgb, 0).data[3] === 0 && M.renderImage(rgb, 0, { ignoreAlpha: true }).data[3] === 255);
+      const xy = M.stereoXY({ frames: 2, sampleRate: 4, bits: 16, raw: [Uint16Array.of(0, 16384), Uint16Array.of(0, 49152)] }, 0.25, 0.25);
+      check('XY 保留双声道相位顺序', xy?.points.length === 2 && xy.points[0] === 0.5 && xy.points[1] === -0.5);
+    }
     {
       const mk = vals => ({ width: vals.length, height: 1, channels: { R: Uint8Array.from(vals) } });
       const d = M.diffImages(mk([0, 255, 7]), mk([255, 255, 2]), { mode: 'xor' });
@@ -2516,6 +3055,14 @@
   }
 
   function bindViews() {
+    $('#branch-graph').addEventListener('click', e => {
+      const button = e.target.closest('[data-branch-index]');
+      if (!button || state.busy) return;
+      const item = branchItems()[Number(button.dataset.branchIndex)];
+      if (!item) return;
+      $('#viewtabs [data-view="analysis"]').click();
+      showBranchItem(item);
+    });
     $$('#viewtabs .vtab').forEach(b => b.addEventListener('click', () => {
       const view = b.dataset.view || 'analysis';
       $$('#viewtabs .vtab').forEach(x => x.classList.toggle('on', x === b));
@@ -2526,6 +3073,7 @@
       $('#pv').style.display = (view === 'about' || view === 'codec') ? 'none' : '';
       $('#filters').style.display = (view === 'analysis' && state.items.some(x => x.result)) ? '' : 'none';
       if (view === 'nodes') {
+        renderBranches();
         nodeEnsureGraph();
         nodeEval();
       } else if (view === 'about') {
@@ -2616,13 +3164,36 @@
         setNote(`二进制文件：已读入前 ${take.length}/${it.bytes.length} 字节的 hex`);
       }
     });
-    $('#codec-brute').addEventListener('click', () => {
-      const list = M.bruteDecode(inp.value);
-      results._list = list;
-      results.innerHTML = list.length ? list.map((r, i) =>
-        `<div class="codec-hit" data-hit="${i}"><span class="kind">${esc(r.path ? r.path.map(codecLabel).join(' → ') : codecLabel(r.kind))}</span><span class="score">${r.score.toFixed(1)}</span><pre>${esc(r.text.slice(0, 400))}</pre></div>`
-      ).join('') : '<div class="cp-note">没有解出可读结果。可以试试自定义 Base 表，或者只粘一段可疑内容再爆破。</div>';
-      setNote(`爆破 ${list.length} 条候选（按可读性 + flag 命中打分），点一条载入结果`);
+    const brute = $('#codec-brute');
+    let bruteInputVersion = 0;
+    inp.addEventListener('input', () => {
+      bruteInputVersion++;
+      results._list = null;
+      results.replaceChildren();
+    });
+    brute.addEventListener('click', async () => {
+      const input = inp.value, version = bruteInputVersion;
+      if (input.length > 16384) { setNote('编码爆破最多处理 16 Ki 字符，请选取可疑片段。', true); return; }
+      brute.disabled = true;
+      setNote('正在尝试编码…');
+      try {
+        const flagFormat = M.getFlagFormat();
+        const list = await submitWorker(ensureWorker(), { kind: 'brute-codec', text: input, flagFormat }, () => {
+          const before = M.getFlagFormat();
+          M.setFlagFormat(flagFormat);
+          try { return M.bruteDecode(input); } finally { M.setFlagFormat(before); }
+        }, 8000);
+        if (version !== bruteInputVersion || inp.value !== input) { setNote('输入已更新，可以重新执行。'); return; }
+        results._list = list;
+        results.innerHTML = list.length ? list.map((r, i) =>
+          `<div class="codec-hit" data-hit="${i}"><span class="kind">${esc(r.path ? r.path.map(codecLabel).join(' → ') : codecLabel(r.kind))}</span><span class="score">${r.score.toFixed(1)}</span><pre>${esc(r.text.slice(0, 400))}</pre></div>`
+        ).join('') : '<div class="cp-note">没有解出可读结果。可以试试自定义 Base 表，或缩小范围再试。</div>';
+        setNote(`爆破 ${list.length} 条候选（按可读性 + flag 命中打分），点一条载入结果`);
+      } catch (e) {
+        if (version === bruteInputVersion && inp.value === input) setNote(e.message || String(e), true);
+      } finally {
+        brute.disabled = false;
+      }
     });
     results.addEventListener('click', e => {
       const hit = e.target.closest && e.target.closest('.codec-hit');
@@ -2632,6 +3203,167 @@
       out.value = r.text; last = { ok: true, text: r.text };
       setNote('已载入候选：' + (r.path ? r.path.map(codecLabel).join(' → ') : codecLabel(r.kind)));
     });
+  }
+
+  function bindCipher() {
+    const form = $('#codec-cipher');
+    const encoding = $('#codec-encoding');
+    const encodingTab = $('#codec-mode-encoding'), cipherTab = $('#codec-mode-cipher');
+    const alg = $('#cipher-algorithm'), key = $('#cipher-key'), format = $('#cipher-format'), input = $('#cipher-in');
+    const output = $('#cipher-out'), outputFormat = $('#cipher-output-format'), file = $('#cipher-file');
+    const save = $('#cipher-save'), note = $('#cipher-note'), run = $('#cipher-run'), useParameter = $('#cipher-use-parameter');
+    const keySource = $('#cipher-key-source'), direction = $('#cipher-direction'), tagInput = $('#cipher-tag');
+    const tagValue = $('#cipher-tag-value'), detach = $('#cipher-detach'), stats = $('#cipher-stats'), statsBox = $('#cipher-stats-result');
+    const keyFields = {
+      caesar: ['位移', '例如 3'], vigenere: ['密钥', '例如 LEMON'], affine: ['密钥 a,b', '例如 5,8'],
+      'rail-fence': ['栅栏行数', '例如 3'], xor: ['密钥（Hex）', '例如 1a2b'],
+      columnar: ['列置换密钥', '例如 ZEBRAS'], playfair: ['Playfair 密钥', '例如 MONARCHY'], hill: ['矩阵 a,b,c,d', '例如 3,3,2,5']
+    };
+    let last = null;
+    let busy = false;
+    function view(cipher) {
+      form.hidden = !cipher;
+      encoding.hidden = cipher;
+      encodingTab.setAttribute('aria-pressed', String(!cipher));
+      cipherTab.setAttribute('aria-pressed', String(cipher));
+    }
+    encodingTab.addEventListener('click', () => view(false));
+    cipherTab.addEventListener('click', () => view(true));
+    function sync() {
+      const aes = M.AES_MODES.includes(alg.value);
+      const classic = M.CLASSIC_CIPHERS.includes(alg.value);
+      const supportsEnc = aes && alg.value !== 'AES-GCM';
+      if (!supportsEnc) keySource.value = 'raw';
+      const useEnc = supportsEnc && keySource.value === 'openssl';
+      const isFile = !classic && format.value === 'file';
+      const [label, placeholder] = useEnc ? ['口令', '按原文件的口令填写'] : keyFields[alg.value] || ['密钥（Hex）', '16、24 或 32 字节'];
+      $('#cipher-key-label').textContent = label;
+      key.placeholder = placeholder;
+      key.type = aes ? 'password' : 'text';
+      const show = (selector, enabled) => $$(selector, form).forEach(label => {
+        label.hidden = !enabled;
+        $('input, select', label).disabled = !enabled;
+      });
+      show('[data-cipher-key-source]', supportsEnc);
+      show('[data-cipher-aes]', aes && !useEnc);
+      show('[data-cipher-enc]', useEnc);
+      show('[data-cipher-gcm]', alg.value === 'AES-GCM');
+      show('[data-cipher-tag-input]', alg.value === 'AES-GCM' && direction.value === 'decrypt');
+      show('[data-cipher-ctr]', alg.value === 'AES-CTR' && !useEnc);
+      $('#cipher-formats').hidden = classic;
+      const hint = $('#cipher-hint');
+      if (hint) hint.textContent = ['columnar', 'playfair', 'hill'].includes(alg.value)
+        ? '只处理英文字母：空格、数字和标点会被丢弃。'
+        : alg.value === 'rail-fence' ? '保留空格、数字和标点。'
+        : ['caesar', 'vigenere', 'affine'].includes(alg.value) ? '只变换英文字母，其他字符原样保留。' : '';
+      file.hidden = !isFile;
+      input.disabled = isFile;
+      stats.disabled = isFile;
+      input.placeholder = isFile ? '使用本机文件作为输入' : '输入要处理的内容';
+    }
+    function displayBytes() {
+      if (last.tag && detach.checked) return last.bytes.subarray(0, last.bytes.length - last.tag.length / 2);
+      return last.bytes;
+    }
+    function showResult() {
+      $('#cipher-tag-output').hidden = !last?.tag;
+      tagValue.value = last?.tag || '';
+      if (!last) { output.value = ''; save.disabled = true; useParameter.hidden = true; return; }
+      save.disabled = false;
+      useParameter.hidden = !last.parameter || !!last.salt;
+      if (last.bytes) {
+        const cap = 16384;
+        const data = displayBytes();
+        const bytes = data.subarray(0, cap);
+        output.value = outputFormat.value === 'base64' ? M.b64encode(bytes) : outputFormat.value === 'utf8'
+          ? new TextDecoder().decode(bytes) : M.hexEncode(bytes);
+        note.textContent = `${fmtSize(data.length)}${data.length > cap ? ' · 预览仅显示前 16 KiB，下载保留全部' : ''}`
+          + (last.parameter ? ` · IV / Counter ${last.parameter}` : '') + (last.salt ? ` · 盐 ${last.salt}` : '');
+      } else {
+        output.value = last.text;
+        note.textContent = `完成 · ${last.text.length} 字符`;
+      }
+    }
+    const clearKeys = () => {
+      key.value = '';
+      $('#cipher-parameter').value = '';
+      tagInput.value = '';
+      detach.checked = false;
+      last = null;
+      note.textContent = '';
+      showResult();
+      sync();
+    };
+    alg.addEventListener('change', clearKeys);
+    keySource.addEventListener('change', clearKeys);
+    direction.addEventListener('change', sync);
+    format.addEventListener('change', sync);
+    outputFormat.addEventListener('change', showResult);
+    detach.addEventListener('change', showResult);
+    $('#cipher-copy-tag').addEventListener('click', () => {
+      if (last?.tag) copyText(last.tag).then(ok => { if (ok) note.textContent = '已复制 Tag（Hex）'; });
+    });
+    save.addEventListener('click', () => {
+      if (last?.bytes) dl('cipher-result.bin', displayBytes());
+      else if (last) dl('cipher-result.txt', last.text, 'text/plain;charset=utf-8');
+    });
+    useParameter.addEventListener('click', () => {
+      if (!last?.parameter) return;
+      $('#cipher-parameter').value = last.parameter;
+      direction.value = 'decrypt';
+      sync();
+    });
+    stats.addEventListener('click', async () => {
+      const text = input.value;
+      if (text.length > 256 * 1024) { note.textContent = '文字统计输入超过 256 Ki 字符'; return; }
+      stats.disabled = true;
+      try {
+        const result = await submitWorker(ensureWorker(), { kind: 'cipher-stats', text }, () => M.letterStatistics(text), 5000);
+        if (input.value !== text) return;
+        const first = `字母数 ${result.total} · 重合指数 ${result.index === null ? '—' : result.index.toFixed(5)}`;
+        const rows = Array.from(result.counts, (n, i) => `${String.fromCharCode(65 + i)}\t${n}\t${result.total ? (100 * n / result.total).toFixed(2) : '0.00'}%`);
+        $('#cipher-stats-text').textContent = [first, ...rows].join('\n');
+        statsBox.hidden = false;
+      } catch (error) {
+        note.textContent = error.message || String(error);
+      } finally {
+        sync();
+      }
+    });
+    input.addEventListener('input', () => { statsBox.hidden = true; });
+    $('#cipher-stats-copy').addEventListener('click', () => copyText($('#cipher-stats-text').textContent));
+    form.addEventListener('submit', async e => {
+      e.preventDefault();
+      if (busy) return;
+      const params = Object.fromEntries(new FormData(form));
+      const controls = $$('fieldset, #cipher-formats select, #cipher-file, #cipher-run', form);
+      busy = true;
+      controls.forEach(el => { el.disabled = true; });
+      last = null;
+      showResult();
+      note.textContent = '处理中…';
+      try {
+        const classic = M.CLASSIC_CIPHERS.includes(params.algorithm);
+        if (!classic && params.format === 'file') {
+          const selected = file.files[0];
+          if (!selected) throw new Error('请选择本机输入文件');
+          if (selected.size > M.CIPHER_MAX_BYTES + M.CIPHER_MAX_OVERHEAD) throw new Error('输入超过 4 MiB');
+          params.input = new Uint8Array(await selected.arrayBuffer());
+        } else if ((params.text || '').length > (classic ? 256 * 1024 : 3 * M.CIPHER_MAX_BYTES)) {
+          throw new Error('输入超过长度上限');
+        }
+        last = await submitWorker(ensureWorker(), { kind: 'cipher', params }, () => M.cipherApply(params), 10000);
+        showResult();
+      } catch (err) {
+        note.textContent = err.message || String(err);
+      } finally {
+        busy = false;
+        controls.forEach(el => { el.disabled = false; });
+        sync();
+      }
+    });
+    run.disabled = false;
+    sync();
   }
 
   // ---------- 版本说明 ----------
@@ -2697,6 +3429,7 @@
     bindFilters();
     bindViews();
     bindCodec();
+    bindCipher();
     bindNodeEditor();
     $('#analyze').addEventListener('click', () => {
       if (!state.busy) runCurrentAnalysis();
@@ -2721,7 +3454,7 @@
       // 修复副本是派生项，只用来查看/导出单份，不进原批量报告
       const done = state.items.filter(x => x.result && !x.derived);
       const tpl = ($('#report-tpl') || {}).value || 'full';
-      if (state.items.length > 1 && done.length) {
+      if (!state.activeBranch && state.items.length > 1 && done.length) {
         // 批量也要认「报告模板」：选速报就出速报，不能永远吐完整报告
         const md = tpl === 'full'
           ? M.buildBatchReport(done.map(x => x.result))

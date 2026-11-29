@@ -1033,6 +1033,21 @@
     "二维码",
     "flag{qr_builtin}"
    ]
+  },
+  {
+   "name": "lzma_unknown_binary.bin",
+   "b64": "XQAAgAD//////////wAAAFJQCoT5m7KAIalp1ifgPgZaXwSNU9QEujlXBQnJNf4eV0xc50AsJ/oXzAGTEZWEWp9oSPLMBIfGb+BpacrJNjJunyjr5s0f1WnMKgB/lpr22Dmp1hkqNOre9S1A/qMx3fu44JJuyEWyZAtc534k6fAOQW2K//6t0AA=",
+   "expect": [
+    "文件内发现 LZMA 流"
+   ]
+  },
+  {
+   "name": "lzma_unknown_text.bin",
+   "b64": "XQAAgAD//////////wAzGwhHWEcNJpJ2Ug86i+hvbHebP/0PQjOWMiYJAl06XMQJLyCwzt6f8Z9wcf2iBRZE96zLhnjc4kYR899O3WuJJZqUYGOzujw53ArMqheHXqdZ7rYU/pjiZygdc4nxKRqoEH2yV3nVCmcQ4jQ8gH///ZLAAA==",
+   "expect": [
+    "已解压",
+    "flag{lzma_probe_full_decode}"
+   ]
   }
  ],
  "units": [

@@ -5,7 +5,7 @@
   'use strict';
   const MDZ = root.MDZ = root.MDZ || {};
 
-  const VERSION = '1.1.0';
+  const VERSION = '1.2.1';
 
   // ---------- 字节 ----------
   function toU8(x) {
@@ -22,6 +22,35 @@
   }
 
   function hex32(n) { return hex(n >>> 0, 8); }
+
+  const MAX_BYTE_SEARCH = 64 * 1024 * 1024;
+
+  function readByteOffset(input) {
+    const text = String(input).trim();
+    if (!/^(?:0x[0-9a-f]+|[0-9]+)$/i.test(text)) return null;
+    const offset = Number(text);
+    return Number.isSafeInteger(offset) ? offset : null;
+  }
+
+  function findByteSequence(input, query, start = 0, end) {
+    const bytes = toU8(input), needle = toU8(query);
+    if (end === undefined) end = bytes.length;
+    if (!needle.length || needle.length > 256) throw new Error('搜索内容须为 1–256 字节');
+    if (bytes.length > MAX_BYTE_SEARCH) throw new Error('文件超过 64 MiB 搜索上限');
+    if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || start > end || end > bytes.length) throw new Error('搜索范围无效');
+    const prefix = new Uint16Array(needle.length);
+    for (let i = 1, n = 0; i < needle.length; i++) {
+      while (n && needle[i] !== needle[n]) n = prefix[n - 1];
+      if (needle[i] === needle[n]) n++;
+      prefix[i] = n;
+    }
+    for (let i = start, n = 0; i < end; i++) {
+      while (n && bytes[i] !== needle[n]) n = prefix[n - 1];
+      if (bytes[i] === needle[n]) n++;
+      if (n === needle.length) return i + 1 - n;
+    }
+    return -1;
+  }
 
   function bytesToHex(bytes, max) {
     const b = toU8(bytes);
@@ -736,7 +765,7 @@
 
   Object.assign(MDZ, {
     VERSION,
-    toU8, hex, hex32, bytesToHex, ascii, utf8, utf16le, utf16be, cstr,
+    toU8, hex, hex32, bytesToHex, readByteOffset, findByteSequence, MAX_BYTE_SEARCH, ascii, utf8, utf16le, utf16be, cstr,
     entropy, printableRatio, strings, utf16strings,
     fnv1a, sha256, sha1,
     detectType, detectDamagedHeader, alternateName, startsWith, finding, artifact, safeSlice, concatBytes,

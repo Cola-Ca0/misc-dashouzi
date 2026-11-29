@@ -109,6 +109,53 @@
     return out;
   }
 
+  function extractSelectedBits(image, options) {
+    const { order, packing, channels, preview = false } = options;
+    const { width, height } = image;
+    const pixels = width * height;
+    if (!Number.isSafeInteger(width) || !Number.isSafeInteger(height) || width < 1 || height < 1 || pixels > 8000000) {
+      throw new Error('图片尺寸无效，或超过 800 万像素');
+    }
+    if (!['row', 'col'].includes(order) || !['msb', 'lsb'].includes(packing) ||
+        !Array.isArray(channels) || !channels.length || channels.length > 4) {
+      throw new Error('请选择通道、位平面和提取顺序');
+    }
+    const seen = new Set();
+    const plan = channels.map(({ key, bits }) => {
+      const values = image.channels && image.channels[key[0]];
+      const high = key.endsWith('hi');
+      if (!/^[RGBA](hi)?$/.test(key) || seen.has(key[0]) || !values || values.length !== pixels ||
+          (high && !(values instanceof Uint16Array)) || !Array.isArray(bits) || !bits.length ||
+          bits.length > 8 || new Set(bits).size !== bits.length || bits.some(b => !Number.isInteger(b) || b < 0 || b > 7)) {
+        throw new Error('所选通道或位平面无效');
+      }
+      seen.add(key[0]);
+      return { values, shifts: bits.map(b => b + (high ? 8 : 0)) };
+    });
+    const bitsPerPixel = plan.reduce((sum, c) => sum + c.shifts.length, 0);
+    const totalBytes = Math.floor(pixels * bitsPerPixel / 8);
+    const bytes = new Uint8Array(preview ? Math.min(totalBytes, 2048) : totalBytes);
+    const deadline = Date.now() + 8000;
+    const msb = packing === 'msb';
+    let acc = 0, used = 0, written = 0;
+    for (let step = 0; step < pixels && written < bytes.length; step++) {
+      if ((step & 8191) === 0 && Date.now() > deadline) throw new Error('提取超时，请减少位平面或缩小图片');
+      const index = order === 'col' ? (step % height) * width + Math.floor(step / height) : step;
+      for (const { values, shifts } of plan) {
+        const value = values[index];
+        for (const shift of shifts) {
+          const bit = (value >> shift) & 1;
+          acc = msb ? (acc << 1) | bit : acc | (bit << used);
+          if (++used !== 8) continue;
+          bytes[written++] = acc;
+          if (written === bytes.length) return { bytes, totalBytes };
+          acc = used = 0;
+        }
+      }
+    }
+    return { bytes, totalBytes };
+  }
+
   function scoreStream(bytes, meta) {
     let score = 0;
     let strong = false;
@@ -301,7 +348,7 @@
   }
 
   // ---------- 渲染 ----------
-  function renderImage(image, maxSide) {
+  function renderImage(image, maxSide, { ignoreAlpha = false } = {}) {
     if (!image || !image.channels || !(image.width > 0) || !(image.height > 0)) return null;
     const w = image.width, h = image.height;
     const scale = maxSide ? Math.min(1, maxSide / Math.max(w, h)) : 1;
@@ -317,7 +364,7 @@
         out[di] = c.Rhi ? c.Rhi[si] : (c.R ? c.R[si] : 0);
         out[di + 1] = c.Ghi ? c.Ghi[si] : (c.G ? c.G[si] : 0);
         out[di + 2] = c.Bhi ? c.Bhi[si] : (c.B ? c.B[si] : 0);
-        out[di + 3] = c.Ahi ? c.Ahi[si] : (c.A ? c.A[si] : 255);
+        out[di + 3] = ignoreAlpha ? 255 : (c.Ahi ? c.Ahi[si] : (c.A ? c.A[si] : 255));
       }
     }
     return { width: W, height: H, data: out };
@@ -342,7 +389,7 @@
   }
 
   Object.assign(MDZ, {
-    SCAN_SETS: SETS, FLAG_RE, channelBytes, extract, scoreStream,
+    SCAN_SETS: SETS, FLAG_RE, channelBytes, extract, extractSelectedBits, scoreStream,
     autoCandidates, deepCandidates, scanImage, renderImage, renderPlane
   });
 })(typeof globalThis !== 'undefined' ? globalThis : this);

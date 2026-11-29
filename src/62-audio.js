@@ -152,6 +152,7 @@
   function audioPCMValue(pcm) {
     const raw = pcm.raw;
     const format = pcm.format, bits = pcm.bits;
+    if (format === 3 && bits === 32 && raw[0] instanceof Float32Array) return (ch, i) => raw[ch][i];
     const fdv = new DataView(new ArrayBuffer(4));
     return function value(ch, i) {
       const v = raw[ch][i];
@@ -274,6 +275,25 @@
     return out;
   }
 
+  function stereoXY(pcm, startSeconds, durationSeconds) {
+    if (!pcm?.raw?.[0] || !pcm.raw[1] || !Number.isFinite(pcm.sampleRate) || pcm.sampleRate <= 0) return null;
+    if (!Number.isFinite(startSeconds) || !Number.isFinite(durationSeconds) || startSeconds < 0 || durationSeconds < 0) return null;
+    const total = Math.min(pcm.frames, pcm.raw[0].length, pcm.raw[1].length);
+    const start = Math.floor(startSeconds * pcm.sampleRate);
+    const end = durationSeconds ? Math.min(total, start + Math.ceil(durationSeconds * pcm.sampleRate)) : total;
+    if (!(end > start)) return null;
+    const stride = Math.ceil((end - start) / 12000);
+    const xy = new Float32Array(2 * Math.ceil((end - start) / stride));
+    const value = pcm.value || audioPCMValue(pcm);
+    let n = 0;
+    for (let i = start; i < end; i += stride) {
+      const x = value(0, i), y = value(1, i);
+      if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
+      xy[n++] = x; xy[n++] = y;
+    }
+    return { points: xy.subarray(0, n), totalFrames: end - start, sampled: stride > 1, sampleRate: pcm.sampleRate };
+  }
+
   function waveform(pcm, buckets) {
     const mix = mixSamples(pcm);
     const count = Math.max(16, Math.min(buckets || 1200, 4000));
@@ -346,6 +366,38 @@
       data, minDb, maxDb, sampleRate: pcm.sampleRate,
       duration: pcm.frames / pcm.sampleRate
     };
+  }
+
+  function spectrogramPixels(spectrum) {
+    const { width, height, maxDb, minDb, data, sampleRate, fftSize } = spectrum;
+    const colors = [[16, 37, 43], [31, 79, 90], [63, 138, 138], [209, 138, 106], [255, 233, 201]];
+    const stops = [0, 0.25, 0.5, 0.75, 1];
+    const palette = [];
+    let segment = 1;
+    for (let i = 0; i < 256; i++) {
+      const stop = i / 255;
+      if (stop > stops[segment]) segment++;
+      const t = (stop - stops[segment - 1]) / (stops[segment] - stops[segment - 1]);
+      palette.push(colors[segment - 1].map((c, j) => Math.round(c + t * (colors[segment][j] - c))));
+    }
+    const pixels = new Uint8ClampedArray(width * height * 4);
+    const span = Math.max(1, maxDb - minDb);
+    const sums = new Float64Array(height);
+    for (let f = 0; f < width; f++) {
+      for (let k = 0; k < height; k++) {
+        const db = data[f * height + k];
+        sums[k] += db;
+        const colorIndex = Math.max(0, Math.min(255, Math.round((db - minDb) / span * 255)));
+        const [r, g, b] = palette[colorIndex] || palette[0];
+        const p = ((height - 1 - k) * width + f) * 4;
+        pixels[p] = r; pixels[p + 1] = g; pixels[p + 2] = b; pixels[p + 3] = 255;
+      }
+    }
+    let best = -Infinity, bestK = 0;
+    for (let k = 1; k < height; k++) {
+      if (sums[k] > best) { best = sums[k]; bestK = k; }
+    }
+    return { width, height, pixels, peak: bestK * sampleRate / fftSize };
   }
 
   // ---------- Morse ----------
@@ -1085,7 +1137,7 @@
   }
 
   Object.assign(MDZ, {
-    parseWAV, decodeWAVPCM, audioPCMValue, extractAudioBits, scanAudioLSB, waveform, fft, spectrogram,
+    parseWAV, decodeWAVPCM, audioPCMValue, extractAudioBits, scanAudioLSB, stereoXY, waveform, fft, spectrogram, spectrogramPixels,
     morseDecodePCM, dtmfDecode, parseID3v2, parseID3v1, decodeID3Text, auditWAV, auditMP3, auditFLAC
   });
 })(typeof globalThis !== 'undefined' ? globalThis : this);
