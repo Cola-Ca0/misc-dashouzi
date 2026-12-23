@@ -61,6 +61,7 @@
         <button class="vtab on" data-view="analysis">分析台</button>
         <button class="vtab" data-view="codec">编码工具</button>
         <button class="vtab" data-view="nodes">节点编辑器</button>
+        <button class="vtab" data-view="web">Web 扫描</button>
         <button class="vtab" data-view="about">版本说明</button>
       </div>
       <div class="spacer"></div>
@@ -288,6 +289,78 @@
         </form>
       </div>
     </div>
+
+    <div class="webpane" id="pane-web" style="display:none">
+      <div class="codecbar" aria-label="Web 扫描子页">
+        <button class="mini" id="web-sub-dir" type="button" aria-pressed="true">目录扫描</button>
+        <button class="mini" id="web-sub-port" type="button" aria-pressed="false">端口扫描</button>
+        <span class="spacer"></span>
+        <span class="cp-note" id="web-cp-state"></span>
+      </div>
+      <div class="codecbar" id="web-cp-bar">
+        <label>companion <input id="web-cp-url" type="text" spellcheck="false" placeholder="http://127.0.0.1:8765" autocomplete="off"></label>
+        <label>token <input id="web-cp-token" type="password" spellcheck="false" placeholder="companion token" autocomplete="off"></label>
+        <button class="btn mini" id="web-cp-connect" type="button">连接</button>
+        <span class="cp-note" id="web-cp-note" role="status"></span>
+      </div>
+      <div class="cp-note">只扫描你拥有授权的目标（CTF / 本地靶场）。扫描请求由本机 companion 发出，网页本体不联网。</div>
+
+      <form class="codec-mode web-mode" id="web-dir" autocomplete="off">
+        <div class="codecbar">
+          <label>目标 URL <input id="web-dir-url" type="text" spellcheck="false" placeholder="http://target:8080/"></label>
+          <label>字典
+            <select id="web-dir-dict">
+              <option value="common">常用字典</option>
+              <option value="full">全部字典（本机 dirsearch）</option>
+              <option value="custom">自定义字典</option>
+            </select>
+          </label>
+          <label>附加后缀 <input id="web-dir-ext" type="text" spellcheck="false" placeholder="可选，如 .php,.zip"></label>
+          <label>Cookie <input id="web-dir-cookie" type="text" spellcheck="false" placeholder="可选，如 PHPSESSID=..."></label>
+          <label>线程 <input id="web-dir-threads" type="number" min="1" max="64" value="20"></label>
+          <label>超时(s) <input id="web-dir-timeout" type="number" min="0.5" max="30" step="0.5" value="5"></label>
+          <label><input id="web-dir-filter" type="checkbox" checked> 过滤软 404</label>
+          <button class="btn mini" id="web-dir-run" type="submit">开始扫描</button>
+          <button class="btn mini" id="web-dir-stop" type="button" disabled>停止</button>
+        </div>
+        <div id="web-dir-custom" hidden>
+          <textarea id="web-dir-custom-text" rows="3" spellcheck="false" placeholder="自定义字典：每行一条路径，如 admin/login.php"></textarea>
+          <input id="web-dir-custom-file" type="file" accept=".txt,.lst,.dic,text/plain" hidden>
+          <button class="btn mini" id="web-dir-custom-load" type="button">读入 .txt 文件</button>
+          <span class="cp-note" id="web-dir-custom-note"></span>
+        </div>
+        <div class="codecbar">
+          <span class="cp-note" id="web-dir-note" role="status"></span>
+          <progress id="web-dir-progress" max="1" value="0" hidden></progress>
+        </div>
+        <div class="codec-results" id="web-dir-results"></div>
+      </form>
+
+      <form class="codec-mode web-mode" id="web-port" hidden autocomplete="off">
+        <div class="codecbar">
+          <label>主机 <input id="web-port-host" type="text" spellcheck="false" placeholder="127.0.0.1 或 example.com"></label>
+          <label>端口
+            <select id="web-port-preset">
+              <option value="common">常用端口</option>
+              <option value="1-1024">1–1024</option>
+              <option value="1-65535">1–65535（慢）</option>
+              <option value="custom">自定义</option>
+            </select>
+          </label>
+          <input id="web-port-custom" type="text" spellcheck="false" placeholder="如 80,443,8000-8100" hidden>
+          <label>线程 <input id="web-port-threads" type="number" min="1" max="500" value="200"></label>
+          <label>超时(s) <input id="web-port-timeout" type="number" min="0.2" max="10" step="0.2" value="1"></label>
+          <button class="btn mini" id="web-port-run" type="submit">开始扫描</button>
+          <button class="btn mini" id="web-port-stop" type="button" disabled>停止</button>
+        </div>
+        <div class="codecbar">
+          <span class="cp-note" id="web-port-note" role="status"></span>
+          <progress id="web-port-progress" max="1" value="0" hidden></progress>
+        </div>
+        <div class="codec-results" id="web-port-results"></div>
+      </form>
+    </div>
+
     <aside class="pv" id="pv">
       <div class="pv-head">
         <span class="pv-title">当前图像</span>

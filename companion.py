@@ -22,19 +22,24 @@ import lzma
 import os
 import platform
 import secrets
+import queue
 import shlex
 import shutil
 import signal
+import socket
+import ssl
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import urllib.error
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, quote, urlparse
 
-VERSION = "0.6.0"
+VERSION = "0.7.0"
 MAX_BODY = 64 * 1024 * 1024
 MAX_RAW = 48 * 1024 * 1024
 MAX_OUTPUT = 4 * 1024 * 1024
@@ -558,6 +563,826 @@ def _fake_tool_main(name: str, argv: list[str]) -> int:
     return 1
 
 
+# ---------- Web 扫描：端口扫描 / 目录扫描（纯标准库；线程 + 轮询式任务） ----------
+
+COMMON_PORTS = [
+    21, 22, 23, 25, 53, 80, 81, 88, 110, 111, 135, 137, 139, 143, 161, 389, 443, 445, 465, 514, 515, 548, 554,
+    587, 631, 636, 873, 993, 995, 1080, 1099, 1433, 1434, 1521, 1723, 1883, 2049, 2181, 2375, 2376, 3000, 3128,
+    3306, 3389, 4444, 5000, 5001, 5432, 5555, 5601, 5672, 5900, 5901, 5984, 6379, 6443, 7001, 7070, 8000, 8001,
+    8008, 8080, 8081, 8088, 8090, 8181, 8443, 8888, 9000, 9001, 9042, 9090, 9200, 9300, 9418, 10000, 11211,
+    15672, 27017, 50000,
+]
+
+PORT_SERVICE = {
+    21: "ftp", 22: "ssh", 23: "telnet", 25: "smtp", 53: "domain", 80: "http", 88: "kerberos", 110: "pop3",
+    111: "rpcbind", 135: "msrpc", 139: "netbios-ssn", 143: "imap", 161: "snmp", 389: "ldap", 443: "https",
+    445: "microsoft-ds", 465: "smtps", 514: "syslog", 587: "submission", 636: "ldaps", 993: "imaps", 995: "pop3s",
+    1080: "socks", 1433: "ms-sql-s", 1521: "oracle", 2049: "nfs", 2375: "docker", 2376: "docker-tls",
+    3000: "http-alt", 3306: "mysql", 3389: "ms-wbt-server", 5432: "postgresql", 5601: "kibana", 5672: "amqp",
+    5900: "vnc", 5984: "couchdb", 6379: "redis", 6443: "kubernetes", 7001: "weblogic", 8000: "http-alt",
+    8008: "http", 8080: "http-proxy", 8081: "http-alt", 8088: "http-alt", 8181: "http-alt", 8443: "https-alt",
+    8888: "http-alt", 9000: "http-alt", 9042: "cassandra", 9090: "http-alt", 9200: "elasticsearch",
+    9300: "es-transport", 11211: "memcached", 15672: "rabbitmq-mgmt", 27017: "mongodb",
+}
+
+# 自写的常见路径（常用字典）
+COMMON_PATHS = """
+robots.txt
+sitemap.xml
+sitemap_index.xml
+favicon.ico
+crossdomain.xml
+clientaccesspolicy.xml
+.well-known/security.txt
+.git/HEAD
+.git/config
+.git/index
+.git/logs/HEAD
+.git/refs/heads/master
+.git/refs/heads/main
+.gitignore
+.gitattributes
+.env
+.env.local
+.env.production
+.env.bak
+.env.example
+.env.save
+.env~
+.svn/entries
+.svn/wc.db
+.hg/requires
+.DS_Store
+.htaccess
+.htpasswd
+.bash_history
+.ssh/id_rsa
+id_rsa
+id_rsa.pub
+index.php
+index.html
+index.htm
+index.asp
+index.aspx
+index.jsp
+index.php.bak
+index.php~
+index.html.bak
+index.html~
+home.php
+main.php
+default.php
+default.asp
+default.aspx
+default.html
+admin
+admin/
+admin.php
+admin.html
+admin.asp
+admin.aspx
+admin.jsp
+admin/index.php
+admin/login
+admin/login.php
+admin/login.html
+admin/login.aspx
+admin/login.jsp
+admin/admin.php
+admin/dashboard
+adminpanel
+admin_panel
+admin-console
+administrator
+administrator/
+administrator/index.php
+manage
+manager
+manager/html
+management
+management/status
+console
+console/login
+console/
+dashboard
+dashboard/
+backend
+backend/
+backend/login
+cpanel
+webadmin
+sysadmin
+wp-admin
+wp-admin/
+wp-login.php
+wp-config.php
+wp-config.php.bak
+wp-config.php~
+wp-config.bak
+wp-content
+wp-content/
+wp-includes
+wp-json
+xmlrpc.php
+login
+login.php
+login.html
+login.asp
+login.aspx
+login.jsp
+login/
+signin
+sign-in
+signin.php
+signin.html
+signup
+signup.php
+register
+register.php
+reg.php
+user
+users
+user/login
+user.php
+user/
+account
+account/login
+member
+members
+profile.php
+auth
+auth/login
+oauth
+oauth/authorize
+sso
+sso/login
+logout
+api
+api/
+api/v1
+api/v2
+api/v1/
+api/v2/
+api/health
+api/docs
+api/swagger
+api-docs
+apidoc
+docs
+doc
+swagger
+swagger-ui.html
+swagger-ui/
+swagger.json
+swagger.yaml
+swagger/v1/swagger.json
+openapi.json
+openapi.yaml
+v2/api-docs
+v3/api-docs
+graphql
+graphiql
+redoc
+actuator
+actuator/health
+actuator/info
+actuator/env
+actuator/beans
+actuator/mappings
+actuator/metrics
+actuator/heapdump
+actuator/logfile
+actuator/gateway/routes
+heapdump
+jolokia
+jolokia/exec
+metrics
+health
+healthz
+readyz
+livez
+status
+info
+info.php
+phpinfo.php
+phpinfo
+test.php
+test.html
+test.txt
+server-status
+server-info
+phpmyadmin
+phpMyAdmin
+pma
+pma/
+adminer.php
+adminer
+mysql
+mysql/
+db
+db.php
+database
+database.php
+db.sql
+database.sql
+dump.sql
+backup.sql
+backup
+backup/
+backups
+backups/
+backup.zip
+backup.rar
+backup.tar.gz
+backup.tar
+backup.7z
+backup.sql.gz
+backup.php
+backup.bak
+www.zip
+www.rar
+www.tar.gz
+web.zip
+site.zip
+website.zip
+source.zip
+src.zip
+src
+source
+sources
+code.zip
+html.zip
+root.zip
+files.zip
+download.zip
+1.zip
+2.zip
+bak.zip
+old.zip
+old
+old/
+new
+new/
+testing
+test
+tests
+dev
+dev/
+staging
+staging/
+uat
+sandbox
+demo
+demo/
+tmp
+tmp/
+temp
+cache
+logs
+log
+log/
+logs/
+access.log
+error.log
+debug.log
+debug
+trace
+config.php
+config.php.bak
+config.php~
+config.inc.php
+config.bak
+configuration.php
+settings.php
+settings.py
+settings.json
+web.config
+config.json
+config.yml
+config.yaml
+config.xml
+config
+config/
+common.php
+functions.php
+conn.php
+connection.php
+connect.php
+inc
+include
+includes
+includes/config.php
+includes/db.php
+wp-config-sample.php
+composer.json
+composer.lock
+package.json
+package-lock.json
+yarn.lock
+requirements.txt
+Gemfile
+pom.xml
+build.gradle
+Dockerfile
+docker-compose.yml
+docker-compose.yaml
+.dockerignore
+Jenkinsfile
+Makefile
+node_modules/
+vendor/
+vendor/composer/installed.json
+upload
+uploads
+uploads/
+upload/
+upload.php
+uploadify.php
+uploadfile
+uploadfiles
+fileupload
+filemanager
+file_manager
+filemanager.php
+elfinder
+elfinder/elfinder.html
+kindeditor
+ueditor
+fckeditor
+ckeditor
+tinymce
+download
+downloads
+download/
+files
+file
+file/
+media
+media/
+static
+static/
+assets
+assets/
+js
+js/
+css
+css/
+images
+images/
+img
+img/
+fonts
+public
+public/
+private
+private/
+data
+data/
+flag
+flag/
+flag.txt
+flag.php
+flag.html
+flag1.txt
+flag2.txt
+FLAG
+flag.txt.bak
+flag.php.bak
+secret
+secret.txt
+secret.php
+key
+key.txt
+password
+password.txt
+passwd
+passwd.txt
+.flag
+test.zip
+log.zip
+a.zip
+wwwroot.zip
+upload.zip
+api.zip
+"""
+
+
+def common_wordlist() -> list[str]:
+    seen = set()
+    out = []
+    for line in COMMON_PATHS.splitlines():
+        w = line.strip()
+        if w and not w.startswith("#") and w not in seen:
+            seen.add(w)
+            out.append(w)
+    return out
+
+
+_FULL_WORDLIST_CACHE: dict = {}
+
+
+def find_full_wordlist() -> Path | None:
+    """找本机 dirsearch 的 db/dicc.txt（运行时读，不把 GPL 字典复制进本仓库）。"""
+    home = Path.home()
+    cands: list[Path] = [home / "dirsearch" / "db" / "dicc.txt"]
+    roots = [home / "AppData" / "Local" / "Programs" / "Python",
+             Path("/usr/lib"), Path("/usr/local/lib"), Path("/opt"), Path("/usr/share")]
+    for root in roots:
+        try:
+            if not root.is_dir():
+                continue
+            for pattern in ("Python*/Lib/site-packages/dirsearch/db/dicc.txt",
+                            "python*/dist-packages/dirsearch/db/dicc.txt",
+                            "python*/site-packages/dirsearch/db/dicc.txt",
+                            "dirsearch/db/dicc.txt"):
+                cands.extend(sorted(root.glob(pattern)))
+        except OSError:
+            continue
+    for entry in sys.path:
+        if entry:
+            cands.append(Path(entry) / "dirsearch" / "db" / "dicc.txt")
+    for cand in cands:
+        try:
+            if cand.is_file():
+                return cand
+        except OSError:
+            continue
+    return None
+
+
+def read_wordlist_lines(path: Path, limit: int = 200000) -> list[str]:
+    out: list[str] = []
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                w = line.strip()
+                if not w or w.startswith("#"):
+                    continue
+                out.append(w)
+                if len(out) >= limit:
+                    break
+    except OSError as e:
+        raise CompanionError(f"读取字典失败：{e}")
+    return out
+
+
+def full_wordlist_info() -> dict:
+    p = find_full_wordlist()
+    if p is None:
+        return {"path": None, "count": 0}
+    key = str(p)
+    try:
+        mtime = p.stat().st_mtime
+    except OSError:
+        mtime = 0.0
+    cached = _FULL_WORDLIST_CACHE.get(key)
+    if cached and cached[0] == mtime:
+        return {"path": key, "count": cached[1]}
+    try:
+        count = len(read_wordlist_lines(p))
+    except CompanionError:
+        return {"path": key, "count": 0}
+    _FULL_WORDLIST_CACHE[key] = (mtime, count)
+    return {"path": key, "count": count}
+
+
+def parse_port_spec(spec: str) -> list[int]:
+    out: set[int] = set()
+    for raw in str(spec).replace(" ", ",").split(","):
+        raw = raw.strip()
+        if not raw:
+            continue
+        try:
+            if "-" in raw:
+                a_s, b_s = raw.split("-", 1)
+                a, b = int(a_s), int(b_s)
+                if a > b:
+                    a, b = b, a
+                if a < 1 or b > 65535:
+                    raise ValueError
+                out.update(range(a, b + 1))
+            else:
+                p = int(raw)
+                if p < 1 or p > 65535:
+                    raise ValueError
+                out.add(p)
+        except ValueError:
+            raise CompanionError(f"端口格式不对：{raw}（示例 80,443,8000-8100）")
+    if not out:
+        raise CompanionError("请填写要扫描的端口")
+    if len(out) > 65535:
+        raise CompanionError("端口太多")
+    return sorted(out)
+
+
+def resolve_scan_ports(params: dict) -> list[int]:
+    preset = str(params.get("preset") or "").strip()
+    if preset == "common":
+        return list(COMMON_PORTS)
+    if preset in ("1-1024", "1-65535"):
+        return parse_port_spec(preset)
+    return parse_port_spec(str(params.get("ports") or ""))
+
+
+def _svc_name(port: int) -> str:
+    if port in PORT_SERVICE:
+        return PORT_SERVICE[port]
+    try:
+        return socket.getservbyport(port, "tcp")
+    except OSError:
+        return ""
+
+
+class ScanJob:
+    def __init__(self, kind: str, params: dict):
+        self.id = secrets.token_hex(8)
+        self.kind = kind
+        self.params = params
+        self.state = "running"     # running | done | stopped | error
+        self.error: str | None = None
+        self.cancel = threading.Event()
+        self.lock = threading.Lock()
+        self.results: list[dict] = []
+        self.done = 0
+        self.total = 0
+        self.extra: dict = {}
+        self.t0 = time.time()
+        self.t1: float | None = None
+
+    def add_result(self, item: dict) -> None:
+        with self.lock:
+            self.results.append(item)
+
+    def snapshot(self) -> dict:
+        with self.lock:
+            return {
+                "ok": True, "id": self.id, "kind": self.kind, "state": self.state,
+                "error": self.error, "done": self.done, "total": self.total,
+                "results": list(self.results), "extra": dict(self.extra),
+                "elapsed_ms": int(((self.t1 or time.time()) - self.t0) * 1000),
+            }
+
+
+def _scan_port(job: ScanJob, family, addr: str, port: int, timeout: float) -> None:
+    s = socket.socket(family, socket.SOCK_STREAM)
+    try:
+        s.settimeout(timeout)
+        rc = s.connect_ex((addr, port))
+        if rc == 0:
+            banner = ""
+            try:
+                s.settimeout(min(0.8, max(0.2, timeout)))
+                data = s.recv(256)
+                if data:
+                    text = data.decode("latin1", "replace")
+                    banner = "".join(ch if 32 <= ord(ch) < 127 else " " for ch in text).strip()[:200]
+            except OSError:
+                pass
+            job.add_result({"port": port, "service": _svc_name(port), "banner": banner})
+    except OSError:
+        pass
+    finally:
+        try:
+            s.close()
+        except OSError:
+            pass
+
+
+def run_port_job(job: ScanJob) -> None:
+    params = job.params
+    host = str(params.get("host") or "").strip()
+    if not host:
+        raise CompanionError("请填写主机")
+    ports = resolve_scan_ports(params)
+    try:
+        threads = max(1, min(500, int(params.get("threads") or 200)))
+    except (TypeError, ValueError):
+        threads = 200
+    try:
+        timeout = max(0.1, min(10.0, float(params.get("timeout") or 1.0)))
+    except (TypeError, ValueError):
+        timeout = 1.0
+    try:
+        infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+    except OSError as e:
+        raise CompanionError(f"解析主机失败：{host}（{e}）")
+    infos.sort(key=lambda i: 0 if i[0] == socket.AF_INET else 1)
+    family = infos[0][0]
+    addr = infos[0][4][0]
+    with job.lock:
+        job.extra["address"] = addr
+        job.total = len(ports)
+    q: queue.Queue = queue.Queue()
+    for p in ports:
+        q.put(p)
+
+    def worker() -> None:
+        while not job.cancel.is_set():
+            try:
+                p = q.get_nowait()
+            except queue.Empty:
+                return
+            try:
+                _scan_port(job, family, addr, p, timeout)
+            finally:
+                with job.lock:
+                    job.done += 1
+
+    ws = [threading.Thread(target=worker, daemon=True) for _ in range(min(threads, len(ports)))]
+    for t in ws:
+        t.start()
+    for t in ws:
+        t.join()
+    with job.lock:
+        job.results.sort(key=lambda r: r["port"])
+
+
+_SCAN_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) misc-dashouzi-webscan/1.0"
+_DIR_READ_CAP = 131072
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _normalize_target(url: str) -> str:
+    u = str(url or "").strip()
+    if not u:
+        raise CompanionError("请填写目标 URL")
+    if "://" not in u:
+        u = "http://" + u
+    parsed = urlparse(u)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise CompanionError("目标 URL 需要是 http:// 或 https:// 地址")
+    return u.rstrip("/")
+
+
+def _scan_dir_words(params: dict) -> tuple[list[str], str]:
+    which = str(params.get("dict") or "common")
+    if which == "custom":
+        text = str(params.get("customDict") or "")
+        words = [w.strip() for w in text.splitlines() if w.strip() and not w.strip().startswith("#")]
+        label = "自定义字典"
+    elif which == "full":
+        path = find_full_wordlist()
+        if path is None:
+            raise CompanionError("没找到本机 dirsearch 字典（db/dicc.txt）—— 安装 dirsearch，或改用自定义字典")
+        words = read_wordlist_lines(path)
+        label = f"dirsearch 字典（{path.name}）"
+    else:
+        words = common_wordlist()
+        label = "常用字典"
+    if not words:
+        raise CompanionError("字典为空：每行填一条路径")
+    exts: list[str] = []
+    for e in str(params.get("extensions") or "").replace(" ", ",").split(","):
+        e = e.strip()
+        if not e:
+            continue
+        if not e.startswith("."):
+            e = "." + e
+        if e not in exts:
+            exts.append(e)
+    if exts:
+        seen = set(words)
+        for w in list(words):
+            if w.endswith("/") or "." in w.rsplit("/", 1)[-1]:
+                continue
+            for e in exts:
+                if w.lower().endswith(e.lower()):
+                    continue
+                nw = w + e
+                if nw not in seen:
+                    seen.add(nw)
+                    words.append(nw)
+    if len(words) > 200000:
+        raise CompanionError("字典太大（展开后超过 200000 条），请精简")
+    return words, label
+
+
+def _dir_fetch(opener, url: str, timeout: float, cookie: str) -> tuple[int, int, str]:
+    headers = {"User-Agent": _SCAN_UA, "Accept": "*/*", "Connection": "close"}
+    if cookie:
+        headers["Cookie"] = cookie
+    req = urllib.request.Request(url, headers=headers, method="GET")
+    body = b""
+    try:
+        resp = opener.open(req, timeout=timeout)
+        try:
+            body = resp.read(_DIR_READ_CAP)
+        finally:
+            resp.close()
+        code = resp.status
+        hdrs = resp.headers
+    except urllib.error.HTTPError as e:
+        code = e.code
+        hdrs = e.headers
+        try:
+            body = e.read(_DIR_READ_CAP)
+        except Exception:  # noqa: BLE001
+            body = b""
+        finally:
+            try:
+                e.close()
+            except Exception:  # noqa: BLE001
+                pass
+    size = len(body)
+    cl = hdrs.get("Content-Length") if hdrs else None
+    if cl and cl.strip().isdigit():
+        size = int(cl.strip())
+    location = (hdrs.get("Location") if hdrs else "") or ""
+    return code, size, location
+
+
+def run_dir_job(job: ScanJob) -> None:
+    params = job.params
+    base = _normalize_target(params.get("url"))
+    words, dict_label = _scan_dir_words(params)
+    try:
+        threads = max(1, min(64, int(params.get("threads") or 20)))
+    except (TypeError, ValueError):
+        threads = 20
+    try:
+        timeout = max(0.5, min(30.0, float(params.get("timeout") or 5)))
+    except (TypeError, ValueError):
+        timeout = 5.0
+    filter_soft = params.get("filterSoft404", True) is not False
+    cookie = str(params.get("cookie") or "").strip()
+    ctx = ssl._create_unverified_context()
+    opener = urllib.request.build_opener(_NoRedirect(), urllib.request.HTTPSHandler(context=ctx))
+
+    # 软 404 基准：先探一个不存在的随机路径
+    probe = base + "/mdz-" + secrets.token_hex(6) + ".txt"
+    try:
+        base_code, base_len, _ = _dir_fetch(opener, probe, timeout, cookie)
+    except Exception as e:  # noqa: BLE001
+        raise CompanionError(f"目标连不上：{base}（{e}）")
+    with job.lock:
+        job.extra["baseline"] = {"status": base_code, "length": base_len}
+        job.extra["dict"] = {"label": dict_label, "count": len(words)}
+        job.extra["errors"] = 0
+        job.total = len(words)
+
+    q: queue.Queue = queue.Queue()
+    for w in words:
+        q.put(w)
+
+    def worker() -> None:
+        while not job.cancel.is_set():
+            try:
+                w = q.get_nowait()
+            except queue.Empty:
+                return
+            try:
+                url = base + "/" + quote(w.lstrip("/"), safe="/%?=&~+:@!$'()*;,.-_")
+                t0 = time.time()
+                try:
+                    code, size, loc = _dir_fetch(opener, url, timeout, cookie)
+                except Exception:  # noqa: BLE001
+                    with job.lock:
+                        job.extra["errors"] = job.extra.get("errors", 0) + 1
+                    continue
+                if code == 404:
+                    continue
+                if filter_soft and code == base_code and size == base_len:
+                    continue
+                job.add_result({
+                    "path": "/" + w.lstrip("/"), "code": code, "size": size,
+                    "ms": int((time.time() - t0) * 1000), "location": loc,
+                })
+            finally:
+                with job.lock:
+                    job.done += 1
+
+    ws = [threading.Thread(target=worker, daemon=True) for _ in range(min(threads, len(words)))]
+    for t in ws:
+        t.start()
+    for t in ws:
+        t.join()
+    with job.lock:
+        job.results.sort(key=lambda r: (r["code"], r["path"]))
+
+
+def _run_scan_job(job: ScanJob) -> None:
+    try:
+        if job.kind == "port":
+            run_port_job(job)
+        elif job.kind == "dir":
+            run_dir_job(job)
+        else:
+            raise CompanionError("未知扫描类型")
+        job.state = "stopped" if job.cancel.is_set() else "done"
+    except CompanionError as e:
+        job.state = "error"
+        job.error = e.message
+    except Exception as e:  # noqa: BLE001
+        job.state = "error"
+        job.error = f"扫描失败：{e}"
+    finally:
+        job.t1 = time.time()
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "misc-dashouzi-companion/" + VERSION
     protocol_version = "HTTP/1.1"
@@ -602,9 +1427,29 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", "0")
         self.end_headers()
 
+    def _scan_status(self, query: str):
+        try:
+            qs = parse_qs(query)
+            job_id = (qs.get("id") or [""])[0]
+            if not job_id:
+                raise CompanionError("缺少 id")
+            with self.server.scan_lock:
+                job = self.server.scan_jobs.get(job_id)
+            if job is None:
+                raise CompanionError("没有这个扫描任务", 404)
+            self._json(200, job.snapshot())
+        except CompanionError as e:
+            self._json(e.code, {"ok": False, "error": e.message})
+
     def do_GET(self):
         self.server.last_seen = time.time()
-        if self.path.split("?", 1)[0] != "/api/status":
+        path, _, query = self.path.partition("?")
+        if path == "/api/scan/status":
+            if not self._auth():
+                return
+            self._scan_status(query)
+            return
+        if path != "/api/status":
             self._json(404, {"ok": False, "error": "not found"})
             return
         if not self._auth():
@@ -615,11 +1460,78 @@ class Handler(BaseHTTPRequestHandler):
             "platform": platform.platform(),
             "tools": tool_status(self.server.fake, self.server.tool_dir),
             "actions": action_specs(),
+            "scan": {
+                "common_ports": COMMON_PORTS,
+                "wordlists": {"common": len(common_wordlist()), "full": full_wordlist_info()},
+            },
         })
+
+    def _run_tool_payload(self, payload: dict) -> dict:
+        data_b64 = payload.get("data_b64") or ""
+        if not isinstance(data_b64, str):
+            raise CompanionError("data_b64 必须是字符串")
+        try:
+            data = base64.b64decode(data_b64, validate=True)
+        except Exception:
+            raise CompanionError("data_b64 不是合法 base64")
+        if len(data) > MAX_RAW:
+            raise CompanionError("文件太大（>48MB）", 413)
+        fields = payload.get("fields") or {}
+        if not isinstance(fields, dict):
+            raise CompanionError("fields 必须是对象")
+        with self.server.run_lock:
+            return run_action(
+                str(payload.get("tool") or ""),
+                str(payload.get("action") or ""),
+                data,
+                str(payload.get("name") or "upload.bin"),
+                fields,
+                fake=self.server.fake,
+                timeout=self.server.timeout,
+            )
+
+    def _scan_start(self, payload: dict) -> dict:
+        kind = str(payload.get("kind") or "")
+        if kind not in ("port", "dir"):
+            raise CompanionError("kind 必须是 port 或 dir")
+        params = payload.get("params") or {}
+        if not isinstance(params, dict):
+            raise CompanionError("params 必须是对象")
+        # 提前校验：明显错误立刻返回给前端
+        if kind == "port":
+            if not str(params.get("host") or "").strip():
+                raise CompanionError("请填写主机")
+            resolve_scan_ports(params)
+        else:
+            _normalize_target(params.get("url"))
+            _scan_dir_words(params)
+        with self.server.scan_lock:
+            running = sum(1 for j in self.server.scan_jobs.values() if j.state == "running")
+            if running >= 4:
+                raise CompanionError("已有 4 个扫描在跑，先等它们结束或停掉", 429)
+            job = ScanJob(kind, params)
+            self.server.scan_jobs[job.id] = job
+            if len(self.server.scan_jobs) > 12:
+                old = sorted((j for j in self.server.scan_jobs.values() if j.state != "running"),
+                             key=lambda j: j.t0)
+                for j in old[: len(self.server.scan_jobs) - 12]:
+                    self.server.scan_jobs.pop(j.id, None)
+        threading.Thread(target=_run_scan_job, args=(job,), daemon=True).start()
+        return {"ok": True, "id": job.id, "kind": kind}
+
+    def _scan_stop(self, payload: dict) -> dict:
+        job_id = str(payload.get("id") or "")
+        with self.server.scan_lock:
+            job = self.server.scan_jobs.get(job_id)
+        if job is None:
+            raise CompanionError("没有这个扫描任务", 404)
+        job.cancel.set()
+        return {"ok": True, "id": job_id, "stopping": True}
 
     def do_POST(self):
         self.server.last_seen = time.time()
-        if self.path.split("?", 1)[0] == "/api/bye":
+        path = self.path.split("?", 1)[0]
+        if path == "/api/bye":
             # 页面关闭时发来的告别：立刻退出，跟着浏览器一起关
             if not self._auth():
                 return
@@ -627,7 +1539,7 @@ class Handler(BaseHTTPRequestHandler):
             if self.server.idle_limit:
                 os._exit(0)
             return
-        if self.path.split("?", 1)[0] != "/api/run":
+        if path not in ("/api/run", "/api/scan/start", "/api/scan/stop"):
             self._json(404, {"ok": False, "error": "not found"})
             return
         if not self._auth():
@@ -655,28 +1567,12 @@ class Handler(BaseHTTPRequestHandler):
             self._json(400, {"ok": False, "error": "payload 必须是对象"})
             return
         try:
-            data_b64 = payload.get("data_b64") or ""
-            if not isinstance(data_b64, str):
-                raise CompanionError("data_b64 必须是字符串")
-            try:
-                data = base64.b64decode(data_b64, validate=True)
-            except Exception:
-                raise CompanionError("data_b64 不是合法 base64")
-            if len(data) > MAX_RAW:
-                raise CompanionError("文件太大（>48MB）", 413)
-            fields = payload.get("fields") or {}
-            if not isinstance(fields, dict):
-                raise CompanionError("fields 必须是对象")
-            with self.server.run_lock:
-                result = run_action(
-                    str(payload.get("tool") or ""),
-                    str(payload.get("action") or ""),
-                    data,
-                    str(payload.get("name") or "upload.bin"),
-                    fields,
-                    fake=self.server.fake,
-                    timeout=self.server.timeout,
-                )
+            if path == "/api/scan/start":
+                result = self._scan_start(payload)
+            elif path == "/api/scan/stop":
+                result = self._scan_stop(payload)
+            else:
+                result = self._run_tool_payload(payload)
             self._json(200, result)
         except CompanionError as e:
             self._json(e.code, {"ok": False, "error": e.message})
@@ -721,6 +1617,8 @@ def make_server(host: str, port: int, token: str, fake: bool = False,
     server.idle_limit = max(0, int(idle))
     server.last_seen = time.time()
     server.run_lock = threading.Lock()
+    server.scan_jobs = {}
+    server.scan_lock = threading.Lock()
     return server
 
 

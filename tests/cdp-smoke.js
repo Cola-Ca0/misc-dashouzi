@@ -700,6 +700,39 @@ function zeroBmp() {
       throw new Error('Crypto 结果或 Worker 分派异常：' + JSON.stringify(extra.crypto));
     }
     await ev(`document.querySelector('#codec-mode-encoding').click()`);
+    // Web 扫描：标签 / 子页切换 / 字典自定义区；未连 companion 时给提示（不真的联网）
+    await ev(`document.querySelector('#viewtabs [data-view="web"]').click()`);
+    const webState = await ev(`(() => {
+      const pane = document.querySelector('#pane-web');
+      const visible = getComputedStyle(pane).display !== 'none';
+      document.querySelector('#web-sub-port').click();
+      const portShown = !document.querySelector('#web-port').hidden && document.querySelector('#web-dir').hidden;
+      document.querySelector('#web-sub-dir').click();
+      const dirShown = !document.querySelector('#web-dir').hidden && document.querySelector('#web-port').hidden;
+      const dd = document.querySelector('#web-dir-dict');
+      dd.value = 'custom';
+      dd.dispatchEvent(new Event('change'));
+      const customShown = !document.querySelector('#web-dir-custom').hidden;
+      const pp = document.querySelector('#web-port-preset');
+      pp.value = 'custom';
+      pp.dispatchEvent(new Event('change'));
+      const portCustomShown = !document.querySelector('#web-port-custom').hidden;
+      return { visible: visible, portShown: portShown, dirShown: dirShown, customShown: customShown, portCustomShown: portCustomShown, pvHidden: getComputedStyle(document.querySelector('#pv')).display === 'none' };
+    })()`);
+    if (!webState.visible || !webState.portShown || !webState.dirShown || !webState.customShown || !webState.portCustomShown || !webState.pvHidden) {
+      throw new Error('Web 扫描面板异常：' + JSON.stringify(webState));
+    }
+    await ev(`(() => {
+      document.querySelector('#web-dir-url').value = 'http://127.0.0.1:9/';
+      const dd = document.querySelector('#web-dir-dict');
+      dd.value = 'common';
+      dd.dispatchEvent(new Event('change'));
+      document.querySelector('#web-dir-run').click();
+    })()`);
+    if (!await waitFor(`document.querySelector('#web-dir-note').textContent.length > 0 && document.querySelector('#web-dir-run').disabled === false`, 8000)) {
+      throw new Error('Web 扫描未连 companion 时没有提示：' + await ev(`document.querySelector('#web-dir-note').textContent`));
+    }
+    extra.webScan = webState;
     await ev(`document.querySelector('#viewtabs [data-view="analysis"]').click()`);
 
     // 可选：对真实赛题跑一遍「候选尺寸 → 修复 → 重新分析」

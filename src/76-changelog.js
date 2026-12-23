@@ -60,6 +60,15 @@
       ]
     },
     {
+      group: 'Web 扫描',
+      items: [
+        '目录扫描（dirsearch 式）：目标 URL + 字典（常用 / 全部 / 自定义）+ 附加后缀，线程 / 超时，软 404 基准过滤；结果列 状态码 / 长度 / 耗时 / Location，带进度条与停止',
+        '端口扫描：主机 + 预设（常用端口 / 1–1024 / 1–65535 / 自定义范围），TCP connect，开放端口给服务名与 banner',
+        '字典三档：常用 = 内置常见路径；全部 = 运行时读取本机 dirsearch 的 db/dicc.txt；自定义 = 粘贴或上传 .txt',
+        '扫描经本机 companion 的 /api/scan/start|status|stop 执行，网页本体保持零网络'
+      ]
+    },
+    {
       group: '通用',
       items: [
         '魔数识别 + 扩展名对账（真身与扩展名不符时点名）',
@@ -79,6 +88,16 @@
   ];
 
   const CHANGELOG = [
+    {
+      version: '1.4.0', date: '2026-12-23', title: 'Web 扫描：目录扫描 + 端口扫描',
+      added: [
+        '新顶层「Web 扫描」页：目录扫描（dirsearch 式）与端口扫描两个子页；任务跑在本机 companion 里，网页轮询进度、随时可停',
+        '目录扫描：字典三档（常用内置 / 全部 = 本机 dirsearch 的 db/dicc.txt / 自定义粘贴或上传 .txt）、附加后缀、线程 / 超时、软 404 基准过滤；结果列状态码、长度、耗时、Location',
+        '端口扫描：常用端口 / 1–1024 / 1–65535 / 自定义范围；TCP connect + 服务名 + banner',
+        'companion 新增 /api/scan/start|status|stop 与 /api/status 的 scan 信息（常用端口、字典可用性）'
+      ],
+      fixed: []
+    },
     {
       version: '1.3.0', date: '2026-12-23', title: 'Crypto 工具箱：RSA + 古典 + XOR',
       added: [

@@ -3076,6 +3076,8 @@
     });
   }
 
+  let webOnShow = null;
+
   function bindViews() {
     $('#branch-graph').addEventListener('click', e => {
       const button = e.target.closest('[data-branch-index]');
@@ -3091,8 +3093,9 @@
       $('#content').style.display = view === 'analysis' ? '' : 'none';
       $('#pane-nodes').style.display = view === 'nodes' ? 'flex' : 'none';
       $('#pane-codec').style.display = view === 'codec' ? 'flex' : 'none';
+      $('#pane-web').style.display = view === 'web' ? 'flex' : 'none';
       $('#pane-about').style.display = view === 'about' ? 'block' : 'none';
-      $('#pv').style.display = (view === 'about' || view === 'codec') ? 'none' : '';
+      $('#pv').style.display = (view === 'about' || view === 'codec' || view === 'web') ? 'none' : '';
       $('#filters').style.display = (view === 'analysis' && state.items.some(x => x.result)) ? '' : 'none';
       if (view === 'nodes') {
         renderBranches();
@@ -3100,6 +3103,8 @@
         nodeEval();
       } else if (view === 'about') {
         renderAbout();
+      } else if (view === 'web') {
+        if (webOnShow) webOnShow();
       } else if (view === 'analysis' && state.result) {
         pvShowResult(state.result);
       }
@@ -3617,6 +3622,278 @@
     syncXor();
   }
 
+  // ---------- Web 扫描（companion 的目录 / 端口扫描） ----------
+  function bindWeb() {
+    const pane = $('#pane-web');
+    if (!pane) return;
+    const cpUrl = $('#web-cp-url'), cpToken = $('#web-cp-token');
+    const cpState = $('#web-cp-state'), cpNote = $('#web-cp-note'), cpBtn = $('#web-cp-connect');
+    const noteSet = (el, text, bad) => { if (!el) return; el.textContent = text || ''; el.style.color = bad ? 'var(--danger)' : ''; };
+    cpUrl.value = state.companion.url || '';
+    cpToken.value = state.companion.token || '';
+    cpUrl.addEventListener('input', () => { state.companion.url = cpUrl.value; saveCompanionPrefs(); });
+    cpToken.addEventListener('input', () => { state.companion.token = cpToken.value.trim(); saveCompanionPrefs(); });
+
+    function paintCp() {
+      const st = state.companion.status;
+      if (st) {
+        const scan = st.scan || {};
+        const wl = scan.wordlists || {};
+        const full = wl.full || {};
+        cpState.innerHTML = '<span class="cp-dot on"></span> 已连接 · v' + esc(st.version || '?') +
+          (full.path ? ' · 全部字典 ' + esc(full.count) + ' 条' : ' · 未找到本机 dirsearch 字典');
+      } else {
+        cpState.innerHTML = '<span class="cp-dot"></span> 未连接 companion（扫描由本机 companion 执行，先启动它）';
+      }
+    }
+    let cpBusy = false;
+    async function connectCp() {
+      if (cpBusy) return false;
+      cpBusy = true;
+      cpBtn.disabled = true;
+      noteSet(cpNote, '连接中…');
+      const c = state.companion;
+      c.url = (cpUrl.value || c.url || '').trim();
+      c.token = (cpToken.value || '').trim();
+      saveCompanionPrefs();
+      startHeartbeat();
+      try {
+        c.status = await M.companionStatus(c.url, c.token);
+        c.error = '';
+        noteSet(cpNote, '已连接');
+        paintCp();
+        return true;
+      } catch (e) {
+        c.status = null;
+        noteSet(cpNote, String(e && e.message || e), true);
+        paintCp();
+        return false;
+      } finally {
+        cpBusy = false;
+        cpBtn.disabled = false;
+      }
+    }
+    cpBtn.addEventListener('click', connectCp);
+    webOnShow = () => {
+      cpUrl.value = state.companion.url || cpUrl.value;
+      cpToken.value = state.companion.token || cpToken.value;
+      paintCp();
+      if (state.companion.token && !cpBusy) connectCp();
+    };
+    paintCp();
+
+    const tabs = { dir: $('#web-sub-dir'), port: $('#web-sub-port') };
+    const forms = { dir: $('#web-dir'), port: $('#web-port') };
+    function showWeb(sub) {
+      for (const k of Object.keys(forms)) {
+        forms[k].hidden = k !== sub;
+        tabs[k].setAttribute('aria-pressed', String(k === sub));
+      }
+    }
+    tabs.dir.addEventListener('click', () => showWeb('dir'));
+    tabs.port.addEventListener('click', () => showWeb('port'));
+
+    const statusClass = code => (code >= 200 && code < 300 ? 'c2' : (code >= 300 && code < 400 ? 'c3' : 'c4'));
+
+    // ---- 目录扫描 ----
+    const dirForm = $('#web-dir'), dirNote = $('#web-dir-note'), dirRes = $('#web-dir-results');
+    const dirDict = $('#web-dir-dict'), dirCustom = $('#web-dir-custom'), dirCustomText = $('#web-dir-custom-text');
+    const dirCustomFile = $('#web-dir-custom-file'), dirCustomLoad = $('#web-dir-custom-load'), dirCustomNote = $('#web-dir-custom-note');
+    const dirProgress = $('#web-dir-progress'), dirRun = $('#web-dir-run'), dirStop = $('#web-dir-stop');
+    function syncDirCustom() { dirCustom.hidden = dirDict.value !== 'custom'; }
+    dirDict.addEventListener('change', syncDirCustom);
+    syncDirCustom();
+    dirCustomLoad.addEventListener('click', () => dirCustomFile.click());
+    dirCustomFile.addEventListener('change', async () => {
+      const f = dirCustomFile.files[0];
+      if (!f) return;
+      try {
+        const text = await f.text();
+        dirCustomText.value = text;
+        noteSet(dirCustomNote, '已读入 ' + f.name + '（' + text.length + ' 字符）');
+      } catch (e) { noteSet(dirCustomNote, '读取文件失败', true); }
+    });
+
+    let dirJob = null;
+    function renderDirResults(list) {
+      const cap = 1000;
+      dirRes.innerHTML = list.slice(0, cap).map(r =>
+        '<div class="webrow"><span class="code ' + statusClass(r.code) + '">' + esc(r.code) + '</span>' +
+        '<span class="path">' + esc(r.path) + '</span>' +
+        '<span class="meta">' + esc(fmtSize(r.size)) + ' · ' + esc(r.ms) + ' ms</span>' +
+        (r.location ? '<span class="loc">→ ' + esc(r.location) + '</span>' : '') + '</div>').join('') +
+        (list.length > cap ? '<div class="cp-note">只显示前 ' + cap + ' 条（共 ' + list.length + ' 条命中）</div>' : '');
+    }
+    function dirTick(st) {
+      if (st.total) { dirProgress.hidden = false; dirProgress.max = st.total; dirProgress.value = st.done; }
+      renderDirResults(st.results || []);
+      const extra = st.extra || {};
+      if (st.state === 'running') {
+        let note = '扫描中… ' + st.done + '/' + st.total;
+        if (extra.dict) note += ' · 字典 ' + extra.dict.label + '（' + extra.dict.count + ' 条）';
+        if (extra.baseline) note += ' · 软 404 基准 ' + extra.baseline.status + ' / ' + extra.baseline.length + 'B';
+        if (extra.errors) note += ' · 网络错误 ' + extra.errors;
+        noteSet(dirNote, note);
+      } else {
+        if (dirJob && dirJob.timer) { clearInterval(dirJob.timer); dirJob.timer = null; }
+        dirRun.disabled = false;
+        dirStop.disabled = true;
+        if (st.state === 'error') noteSet(dirNote, st.error || '扫描失败', true);
+        else if (st.state === 'stopped') noteSet(dirNote, '已停止 · ' + st.done + '/' + st.total + ' · 命中 ' + (st.results || []).length + ' 条');
+        else noteSet(dirNote, '完成 · ' + st.total + ' 条 · 命中 ' + (st.results || []).length + ' 条 · ' + (st.elapsed_ms / 1000).toFixed(1) + ' s' + (extra.errors ? ' · 网络错误 ' + extra.errors : ''));
+      }
+    }
+    function startDirPolling(id) {
+      dirJob = { id: id, timer: null };
+      dirStop.disabled = false;
+      dirProgress.hidden = false; dirProgress.value = 0;
+      const tick = async () => {
+        if (!dirJob || dirJob.id !== id) return;
+        try {
+          const st = await M.companionScanStatus(state.companion.url, state.companion.token, id);
+          if (!dirJob || dirJob.id !== id) return;
+          dirTick(st);
+        } catch (err) {
+          if (dirJob && dirJob.id === id) {
+            if (dirJob.timer) { clearInterval(dirJob.timer); dirJob.timer = null; }
+            dirRun.disabled = false; dirStop.disabled = true;
+            noteSet(dirNote, '查询进度失败：' + (err.message || err), true);
+          }
+        }
+      };
+      dirJob.timer = setInterval(tick, 350);
+      tick();
+    }
+    dirForm.addEventListener('submit', async e => {
+      e.preventDefault();
+      if (dirRun.disabled) return;
+      const url = $('#web-dir-url').value.trim();
+      if (!url) { noteSet(dirNote, '请填写目标 URL', true); return; }
+      const dict = dirDict.value;
+      const params = {
+        url: url, dict: dict,
+        threads: Number($('#web-dir-threads').value) || 20,
+        timeout: Number($('#web-dir-timeout').value) || 5
+      };
+      const ext = $('#web-dir-ext').value.trim();
+      if (ext) params.extensions = ext;
+      const cookie = $('#web-dir-cookie').value.trim();
+      if (cookie) params.cookie = cookie;
+      if (!$('#web-dir-filter').checked) params.filterSoft404 = false;
+      if (dict === 'custom') {
+        const text = dirCustomText.value;
+        if (!text.trim()) { noteSet(dirNote, '自定义字典为空：粘贴路径或读入 .txt', true); return; }
+        params.customDict = text;
+      }
+      const c = state.companion;
+      if (!c.status) { const ok = await connectCp(); if (!ok) { noteSet(dirNote, '未连上 companion：见上方提示', true); return; } }
+      dirRun.disabled = true; dirStop.disabled = true;
+      noteSet(dirNote, '正在启动扫描…');
+      dirRes.innerHTML = '';
+      try {
+        const r = await M.companionScanStart(c.url, c.token, { kind: 'dir', params: params });
+        startDirPolling(r.id);
+      } catch (err) {
+        dirRun.disabled = false;
+        noteSet(dirNote, err.message || String(err), true);
+      }
+    });
+    dirStop.addEventListener('click', async () => {
+      if (!dirJob) return;
+      dirStop.disabled = true;
+      noteSet(dirNote, '正在停止…');
+      try { await M.companionScanStop(state.companion.url, state.companion.token, dirJob.id); }
+      catch (err) { noteSet(dirNote, err.message || String(err), true); dirStop.disabled = false; }
+    });
+
+    // ---- 端口扫描 ----
+    const portForm = $('#web-port'), portNote = $('#web-port-note'), portRes = $('#web-port-results');
+    const portPreset = $('#web-port-preset'), portCustom = $('#web-port-custom');
+    const portProgress = $('#web-port-progress'), portRun = $('#web-port-run'), portStop = $('#web-port-stop');
+    function syncPortCustom() { portCustom.hidden = portPreset.value !== 'custom'; }
+    portPreset.addEventListener('change', syncPortCustom);
+    syncPortCustom();
+    let portJob = null;
+    function renderPortResults(list) {
+      portRes.innerHTML = list.slice(0, 1000).map(r =>
+        '<div class="webrow"><span class="code c2">' + esc(r.port) + '</span>' +
+        '<span class="path">' + esc(r.service || '—') + '</span>' +
+        '<span class="meta">' + esc(r.banner || '') + '</span></div>').join('');
+    }
+    function portTick(st) {
+      if (st.total) { portProgress.hidden = false; portProgress.max = st.total; portProgress.value = st.done; }
+      renderPortResults(st.results || []);
+      const extra = st.extra || {};
+      if (st.state === 'running') {
+        noteSet(portNote, '扫描中… ' + st.done + '/' + st.total + (extra.address ? ' · ' + extra.address : '') + ' · 发现 ' + (st.results || []).length + ' 个开放端口');
+      } else {
+        if (portJob && portJob.timer) { clearInterval(portJob.timer); portJob.timer = null; }
+        portRun.disabled = false;
+        portStop.disabled = true;
+        if (st.state === 'error') noteSet(portNote, st.error || '扫描失败', true);
+        else if (st.state === 'stopped') noteSet(portNote, '已停止 · ' + st.done + '/' + st.total + ' · 开放 ' + (st.results || []).length + ' 个');
+        else noteSet(portNote, '完成 · ' + st.total + ' 个端口 · 开放 ' + (st.results || []).length + ' 个 · ' + (st.elapsed_ms / 1000).toFixed(1) + ' s' + (extra.address ? ' · ' + extra.address : ''));
+      }
+    }
+    function startPortPolling(id) {
+      portJob = { id: id, timer: null };
+      portStop.disabled = false;
+      portProgress.hidden = false; portProgress.value = 0;
+      const tick = async () => {
+        if (!portJob || portJob.id !== id) return;
+        try {
+          const st = await M.companionScanStatus(state.companion.url, state.companion.token, id);
+          if (!portJob || portJob.id !== id) return;
+          portTick(st);
+        } catch (err) {
+          if (portJob && portJob.id === id) {
+            if (portJob.timer) { clearInterval(portJob.timer); portJob.timer = null; }
+            portRun.disabled = false; portStop.disabled = true;
+            noteSet(portNote, '查询进度失败：' + (err.message || err), true);
+          }
+        }
+      };
+      portJob.timer = setInterval(tick, 350);
+      tick();
+    }
+    portForm.addEventListener('submit', async e => {
+      e.preventDefault();
+      if (portRun.disabled) return;
+      const host = $('#web-port-host').value.trim();
+      if (!host) { noteSet(portNote, '请填写主机', true); return; }
+      const preset = portPreset.value;
+      const params = {
+        host: host, preset: preset,
+        threads: Number($('#web-port-threads').value) || 200,
+        timeout: Number($('#web-port-timeout').value) || 1
+      };
+      if (preset === 'custom') {
+        const ports = portCustom.value.trim();
+        if (!ports) { noteSet(portNote, '请填写端口（如 80,443,8000-8100）', true); return; }
+        params.ports = ports;
+      }
+      const c = state.companion;
+      if (!c.status) { const ok = await connectCp(); if (!ok) { noteSet(portNote, '未连上 companion：见上方提示', true); return; } }
+      portRun.disabled = true; portStop.disabled = true;
+      noteSet(portNote, '正在启动扫描…');
+      portRes.innerHTML = '';
+      try {
+        const r = await M.companionScanStart(c.url, c.token, { kind: 'port', params: params });
+        startPortPolling(r.id);
+      } catch (err) {
+        portRun.disabled = false;
+        noteSet(portNote, err.message || String(err), true);
+      }
+    });
+    portStop.addEventListener('click', async () => {
+      if (!portJob) return;
+      portStop.disabled = true;
+      noteSet(portNote, '正在停止…');
+      try { await M.companionScanStop(state.companion.url, state.companion.token, portJob.id); }
+      catch (err) { noteSet(portNote, err.message || String(err), true); portStop.disabled = false; }
+    });
+  }
+
   // ---------- 版本说明 ----------
   function renderAbout() {
     const box = $('#pane-about');
@@ -3682,6 +3959,7 @@
     bindCodec();
     bindCipher();
     bindCrypto();
+    bindWeb();
     bindNodeEditor();
     $('#analyze').addEventListener('click', () => {
       if (!state.busy) runCurrentAnalysis();

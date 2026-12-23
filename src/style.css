@@ -499,3 +499,23 @@ body.no-bg .side-hero { height: 60px; border-bottom-color: transparent; }
 .rsa-row code { flex: 1; min-width: 0; word-break: break-all; white-space: pre-wrap; }
 .rsa-row .mini { flex: none; }
 .codec-hit.frag { cursor: default; opacity: .85; }
+
+/* ---- Web 扫描 ---- */
+.webpane { min-height: 0; display: flex; flex-direction: column; gap: 10px; padding: 14px 18px 18px; overflow: auto; }
+.mainrow > .webpane { flex: 1; min-width: 0; }
+.webpane .codecbar label { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; color: var(--muted); }
+.webpane .codecbar input[type=number] { width: 72px; }
+.webpane .codecbar input[type=text] { min-width: 120px; }
+.web-mode:not([hidden]) { flex: 1; min-height: 0; overflow: auto; }
+#web-dir-custom { display: flex; gap: 8px; align-items: flex-start; flex-wrap: wrap; }
+#web-dir-custom[hidden] { display: none; }
+#web-dir-custom textarea { flex: 1; min-width: 260px; min-height: 64px; resize: vertical; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); color: var(--text); padding: 6px 8px; font-family: var(--mono); font-size: 12px; }
+.webpane progress { width: 180px; height: 12px; }
+.webrow { border: 1px solid var(--line); border-radius: 8px; background: var(--panel); padding: 5px 8px; font-family: var(--mono); font-size: 12px; display: flex; gap: 10px; align-items: baseline; }
+.webrow .code { width: 42px; flex: none; font-weight: 600; }
+.webrow .code.c2 { color: var(--accent); }
+.webrow .code.c3 { color: var(--accent2); }
+.webrow .code.c4 { color: var(--danger); }
+.webrow .path { flex: 1; min-width: 0; word-break: break-all; }
+.webrow .meta { color: var(--muted); flex: none; max-width: 46%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.webrow .loc { color: var(--accent2); flex: none; max-width: 34%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

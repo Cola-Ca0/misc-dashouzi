@@ -4,10 +4,12 @@ import base64
 import http.client
 import json
 import shutil
+import socket
 import sys
 import tempfile
 import threading
 import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import unittest
 import urllib.error
 import urllib.request
@@ -218,6 +220,224 @@ class CompanionHTTP(unittest.TestCase):
         self.assertEqual(res["exit"], 0)
         self.assertIn("ExifTool", res["stdout"])
         self.assertIsInstance(res["artifacts"], list)
+
+
+class ScanUnit(unittest.TestCase):
+    def test_parse_port_spec(self):
+        self.assertEqual(companion.parse_port_spec("80,443,8000-8002"), [80, 443, 8000, 8001, 8002])
+        self.assertEqual(companion.parse_port_spec("8002-8000"), [8000, 8001, 8002])
+        self.assertEqual(companion.parse_port_spec(" 80 , 80 "), [80])
+        for bad in ("", " ", "0", "65536", "abc", "80-"):
+            with self.assertRaises(companion.CompanionError, msg=bad):
+                companion.parse_port_spec(bad)
+
+    def test_resolve_scan_ports(self):
+        self.assertEqual(companion.resolve_scan_ports({"preset": "common"}), companion.COMMON_PORTS)
+        self.assertEqual(len(companion.resolve_scan_ports({"preset": "1-1024"})), 1024)
+        self.assertEqual(companion.resolve_scan_ports({"preset": "custom", "ports": "9,10-11"}), [9, 10, 11])
+        with self.assertRaises(companion.CompanionError):
+            companion.resolve_scan_ports({"preset": "custom", "ports": ""})
+
+    def test_common_wordlist(self):
+        words = companion.common_wordlist()
+        self.assertGreater(len(words), 300)
+        self.assertEqual(len(words), len(set(words)))
+        self.assertIn("robots.txt", words)
+        self.assertIn("admin/login.php", words)
+        self.assertIn(".git/HEAD", words)
+
+    def test_scan_dir_words_custom_and_ext(self):
+        words, label = companion._scan_dir_words({"dict": "custom", "customDict": "a\n# c\n\nb\n"})
+        self.assertEqual(words, ["a", "b"])
+        self.assertEqual(label, "自定义字典")
+        words, _ = companion._scan_dir_words({"dict": "custom", "customDict": "admin\nflag.txt\n", "extensions": ".php,.zip"})
+        self.assertEqual(words, ["admin", "flag.txt", "admin.php", "admin.zip"])
+        with self.assertRaises(companion.CompanionError):
+            companion._scan_dir_words({"dict": "custom", "customDict": ""})
+
+    def test_full_wordlist_info_shape(self):
+        info = companion.full_wordlist_info()
+        self.assertIn("path", info)
+        self.assertIn("count", info)
+
+
+class _ScanSite(BaseHTTPRequestHandler):
+    """测试用站点：固定几个 200/403/302，其余 404；wild=True 时未知路径返回 200。"""
+    wild = False
+
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        path = self.path
+        known = {"/admin/": 200, "/login.php": 200, "/flag.txt": 200, "/api/v1": 200}
+        if path in known:
+            body = b"hello " + path.encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        elif path == "/secret":
+            self.send_response(403)
+            self.send_header("Content-Length", "3")
+            self.end_headers()
+            self.wfile.write(b"no!")
+        elif path == "/go":
+            self.send_response(302)
+            self.send_header("Location", "/admin/")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+        elif type(self).wild:
+            body = b"wildcard page body"
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        else:
+            body = b"not found page x" * 3
+            self.send_response(404)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+
+class CompanionScanHTTP(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.site = ThreadingHTTPServer(("127.0.0.1", 0), _ScanSite)
+        cls.site_port = cls.site.server_address[1]
+        threading.Thread(target=cls.site.serve_forever, daemon=True).start()
+        cls.srv = companion.make_server("127.0.0.1", 0, TOKEN, fake=True)
+        cls.port = cls.srv.server_address[1]
+        threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.site.shutdown()
+        cls.site.server_close()
+        cls.srv.shutdown()
+        cls.srv.server_close()
+
+    def call(self, path, body=None, token=TOKEN):
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}{path}", data=body,
+            headers={"X-MDZ-Token": token, "Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=20) as f:
+                return f.status, json.loads(f.read())
+        except urllib.error.HTTPError as e:
+            try:
+                return e.code, json.loads(e.read())
+            finally:
+                e.close()
+
+    def start_scan(self, kind, params):
+        return self.call("/api/scan/start", json.dumps({"kind": kind, "params": params}).encode())
+
+    def wait_job(self, job_id, timeout=15):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            code, st = self.call(f"/api/scan/status?id={job_id}")
+            self.assertEqual(code, 200)
+            if st["state"] != "running":
+                return st
+            time.sleep(0.05)
+        self.fail("扫描超时未结束")
+
+    def test_status_includes_scan_info(self):
+        code, body = self.call("/api/status")
+        self.assertEqual(code, 200)
+        scan = body["scan"]
+        self.assertIn(80, scan["common_ports"])
+        self.assertGreaterEqual(scan["wordlists"]["common"], 300)
+        self.assertIn("path", scan["wordlists"]["full"])
+        self.assertIn("count", scan["wordlists"]["full"])
+
+    def test_dir_scan_custom_dict(self):
+        params = {
+            "url": f"http://127.0.0.1:{self.site_port}/", "dict": "custom",
+            "customDict": "admin/\nlogin.php\nflag.txt\napi/v1\nsecret\nmissing\n",
+            "threads": 4, "timeout": 2,
+        }
+        code, body = self.start_scan("dir", params)
+        self.assertEqual(code, 200)
+        st = self.wait_job(body["id"])
+        self.assertEqual(st["state"], "done")
+        self.assertEqual(st["done"], st["total"])
+        self.assertEqual(st["extra"]["baseline"]["status"], 404)
+        found = {r["path"]: r for r in st["results"]}
+        self.assertEqual(set(found), {"/admin/", "/login.php", "/flag.txt", "/api/v1", "/secret"})
+        self.assertEqual(found["/secret"]["code"], 403)
+        self.assertEqual(found["/admin/"]["code"], 200)
+        self.assertEqual(found["/admin/"]["size"], len("hello /admin/"))
+
+    def test_dir_scan_soft404_filter(self):
+        _ScanSite.wild = True
+        try:
+            params = {
+                "url": f"http://127.0.0.1:{self.site_port}/", "dict": "custom",
+                "customDict": "admin/\nnope1\nnope2\n", "threads": 2, "timeout": 2,
+            }
+            code, body = self.start_scan("dir", params)
+            self.assertEqual(code, 200)
+            st = self.wait_job(body["id"])
+            self.assertEqual(st["extra"]["baseline"]["status"], 200)
+            self.assertEqual([r["path"] for r in st["results"]], ["/admin/"])
+            params["filterSoft404"] = False
+            code, body = self.start_scan("dir", params)
+            st = self.wait_job(body["id"])
+            self.assertEqual(len(st["results"]), 3)
+        finally:
+            _ScanSite.wild = False
+
+    def test_port_scan_finds_open_port(self):
+        ls = socket.socket()
+        ls.bind(("127.0.0.1", 0))
+        ls.listen(5)
+        try:
+            open_port = ls.getsockname()[1]
+            params = {"host": "127.0.0.1", "preset": "custom",
+                      "ports": f"1,{open_port}", "threads": 4, "timeout": 0.3}
+            code, body = self.start_scan("port", params)
+            self.assertEqual(code, 200)
+            st = self.wait_job(body["id"])
+            self.assertEqual(st["state"], "done")
+            ports = [r["port"] for r in st["results"]]
+            self.assertIn(open_port, ports)
+            self.assertNotIn(1, ports)
+            self.assertEqual(st["extra"]["address"], "127.0.0.1")
+        finally:
+            ls.close()
+
+    def test_scan_stop(self):
+        code, body = self.start_scan("port", {"host": "127.0.0.1", "preset": "1-65535",
+                                              "threads": 20, "timeout": 0.5})
+        self.assertEqual(code, 200)
+        time.sleep(0.2)
+        code, stop = self.call("/api/scan/stop", json.dumps({"id": body["id"]}).encode())
+        self.assertEqual(code, 200)
+        self.assertTrue(stop["stopping"])
+        st = self.wait_job(body["id"], timeout=10)
+        self.assertEqual(st["state"], "stopped")
+        self.assertLess(st["done"], st["total"])
+
+    def test_scan_rejects_bad_requests(self):
+        code, body = self.start_scan("nope", {})
+        self.assertEqual(code, 400)
+        code, body = self.start_scan("port", {"host": "", "preset": "common"})
+        self.assertEqual(code, 400)
+        code, body = self.start_scan("port", {"host": "127.0.0.1", "preset": "custom", "ports": "0-5"})
+        self.assertEqual(code, 400)
+        code, body = self.start_scan("dir", {"url": "ftp://x/", "dict": "common"})
+        self.assertEqual(code, 400)
+        code, body = self.start_scan("dir", {"url": "http://127.0.0.1:1/", "dict": "custom", "customDict": ""})
+        self.assertEqual(code, 400)
+        code, body = self.call("/api/scan/status?id=nope")
+        self.assertEqual(code, 404)
+        code, body = self.call("/api/scan/start", b"{}", token="wrong-token")
+        self.assertEqual(code, 401)
+        code, body = self.call("/api/scan/stop", b'{"id":"nope"}')
+        self.assertEqual(code, 404)
 
 
 if __name__ == "__main__":

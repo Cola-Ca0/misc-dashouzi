@@ -5,7 +5,7 @@
   'use strict';
   const MDZ = root.MDZ = root.MDZ || {};
 
-  const VERSION = '1.3.0';
+  const VERSION = '1.4.0';
 
   // ---------- 字节 ----------
   function toU8(x) {

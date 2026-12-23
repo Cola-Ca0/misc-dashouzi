@@ -109,6 +109,31 @@
     }, 120000);
   }
 
+  // Web 扫描任务（companion 的 /api/scan/* 端点）：启动 → 轮询 → 停止
+  function companionScanStart(base, token, payload) {
+    if (!payload || !payload.kind) throw new Error('缺少扫描类型');
+    return request(base, token, '/api/scan/start', {
+      method: 'POST',
+      headers: { 'X-MDZ-Token': token, 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    }, 20000);
+  }
+
+  function companionScanStatus(base, token, id) {
+    return request(base, token, '/api/scan/status?id=' + encodeURIComponent(id), {
+      method: 'GET',
+      headers: { 'X-MDZ-Token': token }
+    }, 10000);
+  }
+
+  function companionScanStop(base, token, id) {
+    return request(base, token, '/api/scan/stop', {
+      method: 'POST',
+      headers: { 'X-MDZ-Token': token, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: id })
+    }, 10000);
+  }
+
   // 页面关闭时告诉 companion 收摊；keepalive 让它能在 unload 阶段发出去
   function companionBye(base, token) {
     return request(base, token, '/api/bye', {
@@ -151,6 +176,7 @@
 
   Object.assign(MDZ, {
     COMPANION_DEFAULT_URL, MAX_COMPANION_UPLOAD,
-    b64encode, b64encodeAsync, normalizeUrl, companionUrlAllowed, companionStatus, companionRun, companionBye, manualCommands
+    b64encode, b64encodeAsync, normalizeUrl, companionUrlAllowed, companionStatus, companionRun, companionBye, manualCommands,
+    companionScanStart, companionScanStatus, companionScanStop
   });
 })(typeof globalThis !== 'undefined' ? globalThis : this);
