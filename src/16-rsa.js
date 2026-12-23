@@ -100,6 +100,65 @@
 
   const SMALL_PRIMES = [2n, 3n, 5n, 7n, 11n, 13n, 17n, 19n, 23n, 29n, 31n, 37n];
 
+  // Jacobi 符号（n 为奇数正数）
+  function bJacobi(a, n) {
+    a = bmod(a, n);
+    let t = 1n;
+    while (a !== 0n) {
+      while ((a & 1n) === 0n) {
+        a >>= 1n;
+        const r = n & 7n;
+        if (r === 3n || r === 5n) t = -t;
+      }
+      const tmp = a; a = n; n = tmp;
+      if ((a & 3n) === 3n && (n & 3n) === 3n) t = -t;
+      a = a % n;
+    }
+    return n === 1n ? t : 0;
+  }
+
+  // 强 Lucas 概率素性检验（Baillie–PSW 的 Lucas 一半；Selfridge 参数）
+  function bLucasPRP(n) {
+    let d0 = 5n, sign = 1n;
+    for (let i = 0; i < 100; i++) {
+      const j = bJacobi(d0, n);
+      if (j === -1n) break;
+      if (j === 0n) {
+        const g = bgcd(bAbs(d0), n);
+        if (g > 1n && g < n) return false;
+        if (g === n) return true;
+      }
+      sign = -sign;
+      d0 = sign * (bAbs(d0) + 2n);
+      if (i === 99) return false;
+    }
+    const D = d0, P = 1n, Q = (1n - D) / 4n;
+    const inv2 = (n + 1n) >> 1n;
+    let d = n + 1n, s = 0;
+    while ((d & 1n) === 0n) { d >>= 1n; s++; }
+    let U = 0n, V = 2n % n, Qk = 1n;
+    const bits = d.toString(2);
+    for (let i = 0; i < bits.length; i++) {
+      U = (U * V) % n;
+      V = bmod(V * V - 2n * Qk, n);
+      Qk = (Qk * Qk) % n;
+      if (bits[i] === '1') {
+        const t1 = bmod(P * U + V, n);
+        const t2 = bmod(D * U + P * V, n);
+        U = (t1 * inv2) % n;
+        V = (t2 * inv2) % n;
+        Qk = (Qk * Q) % n;
+      }
+    }
+    if (U === 0n || V === 0n) return true;
+    for (let r = 1; r < s; r++) {
+      V = bmod(V * V - 2n * Qk, n);
+      Qk = (Qk * Qk) % n;
+      if (V === 0n) return true;
+    }
+    return false;
+  }
+
   function bisProbablePrime(n) {
     if (n < 2n) return false;
     for (const p of SMALL_PRIMES) {
@@ -108,9 +167,11 @@
     }
     let d = n - 1n, s = 0;
     while ((d & 1n) === 0n) { d >>= 1n; s++; }
-    const bases = n < 0x10000000000000000n
+    const tiny = n < 0x10000000000000000n;
+    // n < 2^64：这 7 个基底是确定性的；更大：12 个基底 + BPSW 的 Lucas 检验
+    const bases = tiny
       ? [2n, 325n, 9375n, 28178n, 450775n, 9780504n, 1795265022n]
-      : [2n, 3n, 5n, 7n, 11n, 13n, 17n, 19n, 23n, 29n, 31n, 37n, 41n, 43n, 47n];
+      : [2n, 3n, 5n, 7n, 11n, 13n, 17n, 19n, 23n, 29n, 31n, 37n];
     for (const a of bases) {
       if (a % n === 0n) continue;
       let x = bmodPow(a, d, n);
@@ -122,7 +183,7 @@
       }
       if (composite) return false;
     }
-    return true;
+    return tiny ? true : bLucasPRP(n);
   }
 
   let primeCache = null, primeCacheLimit = 0;
@@ -353,7 +414,8 @@
   function derBigInt(b, node) {
     if (node.tag !== 0x02) throw new Error('DER：期望 INTEGER');
     const raw = derContent(b, node);
-    if (!raw.length) return 0n;
+    if (!raw.length) throw new Error('DER：INTEGER 为空');
+    if (raw[0] & 0x80) throw new Error('DER：不支持负整数');
     let h = '';
     for (let i = 0; i < raw.length; i++) h += raw[i].toString(16).padStart(2, '0');
     return BigInt('0x' + h);
@@ -395,7 +457,7 @@
     const m = /-----BEGIN ([A-Z0-9 ]+)-----([\s\S]*?)-----END \1-----/.exec(s);
     if (!m) throw new Error('找不到 PEM 块（-----BEGIN …-----）');
     const label = m[1].trim();
-    if (/ENCRYPTED/i.test(label)) throw new Error('不支持加密的 PEM 私钥');
+    if (/ENCRYPTED/i.test(label) || /Proc-Type\s*:[^\n]*ENCRYPTED/i.test(m[2])) throw new Error('不支持加密的 PEM 私钥');
     const body = m[2].replace(/\s+/g, '');
     if (!body || !/^[A-Za-z0-9+/]+={0,2}$/.test(body)) throw new Error('PEM 正文不是合法 Base64');
     const bytes = MDZ.b64decode(body);
@@ -409,6 +471,42 @@
   }
 
   // ---------- 单组自动求解 ----------
+  // 把一个数完全分解为素数（含重数）；分解不完整返回 null
+  function bCompleteFactors(x) {
+    const out = [];
+    const stack = [x];
+    let guard = 0;
+    while (stack.length) {
+      if (++guard > 64) return null;
+      const v = stack.pop();
+      if (v === 1n) continue;
+      if (v <= 1n) return null;
+      if (bisProbablePrime(v)) { out.push(v); continue; }
+      let f = bTrialFactor(v, 100000);
+      if (!f) f = bFermatFactor(v, 100000);
+      if (!f) f = bPollardRho(v, 200000);
+      if (!f) f = bPollardPm1(v, 10000);
+      if (!f) return null;
+      stack.push(f.p, f.q);
+    }
+    return out;
+  }
+
+  // φ(n) = ∏ pᵏ⁻¹(p − 1)；list 是带重数的素因子
+  function phiFromPrimes(list) {
+    const sorted = list.slice().sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    let phi = 1n;
+    for (let i = 0; i < sorted.length;) {
+      let j = i;
+      while (j < sorted.length && sorted[j] === sorted[i]) j++;
+      let pk = 1n;
+      for (let t = 0; t < j - i - 1; t++) pk *= sorted[i];
+      phi *= pk * (sorted[i] - 1n);
+      i = j;
+    }
+    return phi;
+  }
+
   function rsaSolve(params) {
     const p = params || {};
     const attempts = [];
@@ -424,11 +522,18 @@
     let dp = parseBigInt(p.dp, 'dp');
     let dq = parseBigInt(p.dq, 'dq');
 
+    let pemError = null;
     if (p.pem && String(p.pem).trim()) {
       try {
         const key = rsaParsePem(p.pem);
         if (n == null && key.n) n = BigInt(key.n);
-        if (e == null && key.e) { e = BigInt(key.e); eKnown = true; }
+        if (key.e) {
+          // PEM 里的 e 说了算：表单的 e 输入框预填了 65537，不能让默认值盖掉 e=3 这类密钥
+          const ke = BigInt(key.e);
+          if (e != null && e !== ke) add('pem-e', 'PEM 指数', 'success', `用 PEM 里的 e = ${ke} 覆盖表单的 ${e}`);
+          e = ke;
+          eKnown = true;
+        }
         if (d == null && key.d) d = BigInt(key.d);
         if (pf == null && key.p) pf = BigInt(key.p);
         if (qf == null && key.q) qf = BigInt(key.q);
@@ -436,56 +541,83 @@
         if (dq == null && key.dq) dq = BigInt(key.dq);
         add('pem', 'PEM 解析', 'success', '识别为 ' + key.kind);
       } catch (err) {
+        pemError = err;
         add('pem', 'PEM 解析', 'failed', err.message || String(err));
       }
     }
-    if (n == null) throw new Error('请填写 n（或粘贴 PEM 公钥 / 私钥）');
+    if (n == null) {
+      if (pemError) throw new Error('PEM 解析失败：' + (pemError.message || pemError));
+      throw new Error('请填写 n（或粘贴 PEM 公钥 / 私钥）');
+    }
     if (n <= 1n) throw new Error('n 必须大于 1');
     if (e == null) e = 65537n;
     if (e < 2n) throw new Error('e 必须大于 1');
-    add('params', '参数', 'success', `n 为 ${bBitLength(n)} 位 · e = ${e}` + (c != null ? ' · 给了 c' : ''));
+    for (const pair of [['c', c], ['p', pf], ['q', qf], ['d', d], ['dp', dp], ['dq', dq]]) {
+      if (pair[1] != null && pair[1] < 0n) throw new Error(pair[0] + ' 不能为负数');
+    }
+    add('params', '参数', 'success', `n 为 ${bBitLength(n)} 位 · e = ${e}${eKnown ? '' : '（未给，用默认值）'}` + (c != null ? ' · 给了 c' : ''));
 
-    let factors = null, phi = null, dFound = d, m = null;
+    let factors = null, phi = null, dFound = d, dDerived = false, m = null;
 
     function setFactors(f, id, label) {
       if (!f || factors) return false;
+      if (!(f.p > 1n && f.q > 1n && f.p < n && f.q < n)) return false;
       if (f.p * f.q !== n) return false;
       factors = f;
       add(id, label, 'success', 'p = ' + f.p + '\nq = ' + f.q);
       return true;
     }
 
-    if (d != null) add('given-d', '已知 d', 'success', 'd = ' + d);
-
-    // 1. 已知 p / q
-    if (pf != null || qf != null) {
-      if (pf != null && qf != null) {
-        if (pf * qf === n) setFactors({ p: pf, q: qf }, 'known-pq', '已知 p、q');
-        else add('known-pq', '已知 p、q', 'failed', 'p × q ≠ n');
-      } else if (pf != null) {
-        if (n % pf === 0n) setFactors({ p: pf, q: n / pf }, 'known-pq', '已知 p');
-        else add('known-pq', '已知 p', 'failed', 'p 不能整除 n');
-      } else {
-        if (n % qf === 0n) setFactors({ p: n / qf, q: qf }, 'known-pq', '已知 q');
-        else add('known-pq', '已知 q', 'failed', 'q 不能整除 n');
+    // 解密并校验；校验失败就丢掉 d（推出来的或用户给的都丢），继续后面的攻击
+    function tryDecrypt(via, label) {
+      if (m != null || c == null || dFound == null) return;
+      const cand = bmodPow(c, dFound, n);
+      if (eKnown || dDerived) {
+        if (bmodPow(cand, e, n) !== bmod(c, n)) {
+          add(via, label, 'failed', '校验 m^e ≡ c 不通过（d 或因子可能不对）');
+          dFound = null;
+          dDerived = false;
+          return;
+        }
       }
+      m = cand;
+      add(via, label, 'success', 'm = ' + m + (eKnown || dDerived ? '' : '（未给 e，无法校验）'));
     }
 
-    // 2. dp / dq 泄露
+    if (d != null) add('given-d', '已知 d', 'success', 'd = ' + d);
+
+    // 1. 已知 p / q（两个都给但乘积不对时，退回用能整除 n 的那一个）
+    if (pf != null || qf != null) {
+      let fa = null, label = '';
+      if (pf != null && qf != null) {
+        if (pf > 1n && qf > 1n && pf * qf === n) { fa = { p: pf, q: qf }; label = '已知 p、q'; }
+        else {
+          add('known-pq', '已知 p、q', 'failed', 'p × q ≠ n');
+          if (pf > 1n && pf < n && n % pf === 0n) { fa = { p: pf, q: n / pf }; label = '已知 p（忽略不匹配的 q）'; }
+          else if (qf > 1n && qf < n && n % qf === 0n) { fa = { p: n / qf, q: qf }; label = '已知 q（忽略不匹配的 p）'; }
+        }
+      } else if (pf != null) {
+        if (pf > 1n && pf < n && n % pf === 0n) { fa = { p: pf, q: n / pf }; label = '已知 p'; }
+        else add('known-pq', '已知 p', 'failed', 'p 不是 n 的真因子');
+      } else {
+        if (qf > 1n && qf < n && n % qf === 0n) { fa = { p: n / qf, q: qf }; label = '已知 q'; }
+        else add('known-pq', '已知 q', 'failed', 'q 不是 n 的真因子');
+      }
+      if (fa) setFactors(fa, 'known-pq', label);
+    }
+
+    // 2. dp / dq 泄露（放在「已知 d」之前——d 可能是写错的）
     for (const pair of [['dp', dp], ['dq', dq]]) {
       const name = pair[0], val = pair[1];
-      if (val == null || factors || dFound != null) continue;
+      if (val == null || factors) continue;
       if (e > 200000n) { add(name + '-leak', name + ' 泄露', 'skipped', 'e 过大（> 200000），不做枚举'); continue; }
       const f = bDpLeak(n, e, val);
-      if (f) setFactors(f, name + '-leak', name + ' 泄露');
+      if (f && f.p > 1n && f.q > 1n && f.p < n && f.q < n) setFactors(f, name + '-leak', name + ' 泄露');
       else add(name + '-leak', name + ' 泄露', 'failed', `k = 1…${e} 内未找到因子`);
     }
 
-    // 3. n 是素数
-    if (!factors && phi == null && n > 2n && bisProbablePrime(n)) {
-      phi = n - 1n;
-      add('prime-n', 'n 是素数', 'success', 'φ(n) = n − 1');
-    }
+    // 3. 已知 d：先直接解密（校验不过就把 d 丢掉，继续后面的攻击）
+    if (dFound != null) tryDecrypt('decrypt-given', '已知 d 解密');
 
     // 4. 小公钥指数开方
     if (m == null && c != null && e >= 2n && e <= 64n) {
@@ -494,17 +626,24 @@
       else add('small-e', '小指数开方', 'failed', `c + k·n（k ≤ 2000）都不是完全 ${e} 次方`);
     }
 
-    // 5. Wiener
-    if (m == null && !factors && dFound == null) {
+    // 5. n 是素数（n < 2^64 确定性 MR；更大 12 基底 + 强 Lucas）
+    if (m == null && !factors && phi == null && n > 2n && bisProbablePrime(n)) {
+      phi = n - 1n;
+      add('prime-n', 'n 是素数', 'success', 'φ(n) = n − 1');
+    }
+
+    // 6. Wiener
+    if (m == null && !factors && dFound == null && phi == null) {
       const w = bWiener(e, n);
       if (w) {
         setFactors({ p: w.p, q: w.q }, 'wiener', 'Wiener 攻击');
         dFound = w.d;
+        dDerived = true;
         add('wiener-d', 'Wiener 求出 d', 'success', 'd = ' + w.d);
       } else add('wiener', 'Wiener 攻击', 'failed', 'e/n 的渐近分数里没有小 d');
     }
 
-    // 6. 分解 n（已经有 m / d / 因子就不再白费力气）
+    // 7. 分解 n
     if (m == null && !factors && phi == null && dFound == null) {
       const sq = bisqrt(n);
       const trials = [
@@ -522,30 +661,27 @@
       }
     }
 
-    // 7. 由 φ 求 d
-    if (factors && phi == null) phi = (factors.p - 1n) * (factors.q - 1n);
-    if (dFound == null && phi != null) {
+    // 8. 算 φ：p=q、多素因子都按 ∏ pᵏ⁻¹(p − 1)，不再假设 n 是两个不同素数之积
+    if (m == null && phi == null && factors != null) {
+      const fp = bCompleteFactors(factors.p), fq = bCompleteFactors(factors.q);
+      if (fp && fq) {
+        phi = phiFromPrimes(fp.concat(fq));
+        const total = fp.length + fq.length;
+        add('phi', 'φ 计算', 'success', total === 2 ? 'φ = (p − 1)(q − 1)' : `n 含 ${total} 个素因子（按重数），φ = ∏ pᵏ⁻¹(p − 1)`);
+      } else add('phi', 'φ 计算', 'failed', '因子未完全分解为素数，φ 算不出来');
+    }
+
+    // 9. 求 d 并解密
+    if (m == null && phi != null && dFound == null) {
       const g = bgcd(e, phi);
       if (g !== 1n) add('derive-d', '由 φ 求 d', 'failed', 'e 与 φ 不互素（gcd = ' + g + '）');
       else {
         dFound = bmodInv(e, phi);
-        add('derive-d', '由 φ 求 d', 'success', 'd = ' + dFound);
+        if (dFound == null) add('derive-d', '由 φ 求 d', 'failed', '模 φ 的逆元不存在');
+        else { dDerived = true; add('derive-d', '由 φ 求 d', 'success', 'd = ' + dFound); }
       }
     }
-
-    // 8. 解密
-    let decryptOk = false;
-    if (m == null && dFound != null && c != null) {
-      const cand = bmodPow(c, dFound, n);
-      if (eKnown) {
-        const ok = bmodPow(cand, e, n) === bmod(c, n);
-        if (ok) { m = cand; decryptOk = true; add('decrypt', '解密 c', 'success', 'm = ' + m); }
-        else add('decrypt', '解密 c', 'failed', '校验 m^e ≡ c 不通过（d 或 e 可能不对）');
-      } else {
-        m = cand; decryptOk = true;
-        add('decrypt', '解密 c', 'success', 'm = ' + m + '（未给 e，无法校验）');
-      }
-    }
+    if (m == null && dFound != null && c != null) tryDecrypt('decrypt', '解密 c');
 
     let hex = null, text = null, pkcs1 = null;
     if (m != null) {
@@ -577,7 +713,7 @@
       text: text || null,
       pkcs1: pkcs1 || null
     };
-    return { ok: !!(m != null || dFound != null || factors), attempts, found, decryptOk };
+    return { ok: !!(m != null || dFound != null), attempts, found, decryptOk: m != null };
   }
 
   // ---------- 多组攻击 ----------
@@ -599,6 +735,7 @@
         if (n == null || e == null || c == null) throw new Error('n / e / c 不能为空');
         if (n <= 1n) throw new Error('n 必须大于 1');
         if (e < 2n) throw new Error('e 必须大于 1');
+        if (c < 0n) throw new Error('c 不能为负数');
         rows.push({ line: i + 1, n, e, c, p: null, q: null, d: null, m: null });
       } catch (err) {
         add('parse', '解析', 'failed', '第 ' + (i + 1) + ' 行：' + (err.message || err));
@@ -608,20 +745,20 @@
 
     // 共享素因子
     let shared = 0;
+    const sameN = new Set(rows.map(r => r.n.toString())).size < rows.length;
     for (let i = 0; i < rows.length; i++) {
       for (let j = i + 1; j < rows.length; j++) {
         const a = rows[i], b = rows[j];
         if (a.n === b.n) continue;
         const g = bgcd(a.n, b.n);
-        if (g > 1n && g < a.n && g < b.n) {
-          if (!a.p) { a.p = g; a.q = a.n / g; }
-          if (!b.p) { b.p = g; b.q = b.n / g; }
-          add('gcd', '共享素因子', 'success', `第 ${a.line}、${b.line} 行：gcd = ${g}`);
-          shared++;
-        }
+        if (g <= 1n) continue;
+        let hit = false;
+        if (g < a.n && !a.p) { a.p = g; a.q = a.n / g; hit = true; }
+        if (g < b.n && !b.p) { b.p = g; b.q = b.n / g; hit = true; }
+        if (hit) { add('gcd', '共享素因子', 'success', `第 ${a.line}、${b.line} 行：gcd = ${g}`); shared++; }
       }
     }
-    if (!shared) add('gcd', '共享素因子', 'failed', '两两 gcd 都是 1');
+    if (!shared) add('gcd', '共享素因子', 'failed', sameN ? '两两 gcd 都是 1（相同模数见共模）' : '两两 gcd 都是 1');
 
     // 共模攻击：同 n 不同 e
     const byN = new Map();
@@ -683,7 +820,7 @@
           if (bgcd(group[i].n, group[j].n) !== 1n) { coprime = false; break; }
         }
       }
-      if (!coprime) { add('broadcast', '广播攻击', 'failed', `e = ${eKey}：模数不两两互素（先看共享素因子）`); continue; }
+      if (!coprime) { add('broadcast', '广播攻击', 'failed', `e = ${eKey}：模数不两两互素或相同（先看共享素因子 / 共模）`); continue; }
       let N = 1n;
       for (const r of group) N *= r.n;
       let x = 0n, crtOk = true;
@@ -706,15 +843,22 @@
     }
     if (!broadcastTried) add('broadcast', '广播攻击', 'skipped', '没有同 e 的多组行');
 
-    // 已分解的行：求 d 并解密
+    // 已分解的行：完整分解 → φ → d → 解密（必须过 m^e ≡ c 校验，不静默给错明文）
     for (const r of rows) {
       if (!r.p || !r.q) continue;
-      const phi = (r.p - 1n) * (r.q - 1n);
+      const fp = bCompleteFactors(r.p), fq = bCompleteFactors(r.q);
+      if (!fp || !fq) { add('decrypt', '解密', 'failed', `第 ${r.line} 行：找到的因子没完全分解，φ 算不出来`); continue; }
+      const phi = phiFromPrimes(fp.concat(fq));
       const dd = bmodInv(r.e, phi);
       if (dd == null) { add('decrypt', '解密', 'failed', `第 ${r.line} 行：e 与 φ 不互素`); continue; }
       r.d = dd;
       if (r.m == null) {
-        r.m = bmodPow(r.c, dd, r.n);
+        const cand = bmodPow(r.c, dd, r.n);
+        if (bmodPow(cand, r.e, r.n) !== bmod(r.c, r.n)) {
+          add('decrypt', '解密', 'failed', `第 ${r.line} 行：m^e ≡ c 校验不通过（因子不完整？）`);
+          continue;
+        }
+        r.m = cand;
         add('decrypt', '解密', 'success', `第 ${r.line} 行：m = ${r.m}`);
       }
     }
@@ -739,6 +883,6 @@
   Object.assign(MDZ, {
     parseBigInt, bmodPow, bgcd, begcd, bmodInv, bisqrt, biroot, bisProbablePrime,
     bTrialFactor, bFermatFactor, bPollardRho, bPollardPm1, bWiener, bDpLeak, bSmallERoot,
-    parseRsaDer, rsaParsePem, rsaSolve, rsaMultiSolve
+    bJacobi, bLucasPRP, parseRsaDer, rsaParsePem, rsaSolve, rsaMultiSolve
   });
 })(typeof globalThis !== 'undefined' ? globalThis : this);

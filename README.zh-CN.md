@@ -232,7 +232,7 @@ python build.py
 # 发布版：不内联壁纸（仓库里的成品就是这个）
 python build.py --no-bg
 
-# 回归测试（单元向量 + 132 个 fixture + 真实样本 + fuzz + 修复 + 音频/pcap/条码 + 对比/报告/递归树）
+# 回归测试（单元向量 + 136 个 fixture + 真实样本 + fuzz + 修复 + 音频/pcap/条码 + 对比/报告/递归树）
 node tests/run.js
 
 # 浏览器自检（file://）
@@ -302,7 +302,7 @@ companion.py        可选的本地工具桥（stdlib，仅回环）
 
 ## 版本
 
-v1.3.0（2026-12-23）— Crypto 工具箱：新增「Crypto 求解」模式（RSA 工具箱自动攻击 + 多组共模 / 广播 / 共享素因子 + PEM 解析；古典求解：维吉尼亚自动、单表替换爬山、凯撒 / 仿射 / 栅栏穷举；XOR 破解：单字节 / 重复密钥 / crib-drag）；「加密 / 解密」新增 Beaufort、自动密钥（Autokey）、希尔 3×3。Node 回归 600 项，浏览器自检 167 项，Edge CDP 冒烟通过。
+v1.3.0（2026-12-23）— Crypto 工具箱：新增「Crypto 求解」模式（RSA 工具箱自动攻击 + 多组共模 / 广播 / 共享素因子 + PEM 解析；古典求解：维吉尼亚自动、单表替换爬山、凯撒 / 仿射 / 栅栏穷举；XOR 破解：单字节 / 重复密钥 / crib-drag）；「加密 / 解密」新增 Beaufort、自动密钥（Autokey）、希尔 3×3。Node 回归 618 项，浏览器自检 167 项，Edge CDP 冒烟通过。
 
 v1.2.1（2026-11-29）— v1.2 补充。增加 GCM 独立 Tag、OpenSSL enc PBKDF2 口令模式、列置换、Playfair、希尔和字母统计；可跳偏移、搜索和切片的 Hex 查看器接入分析分支；频谱和编码爆破迁入 Worker，LSB 复用像素缓冲；Worker 不可用时新工具回退主线程，Hex 续搜不再重复命中唯一匹配，古典密码标注非字母处理方式。Node 回归 553 项，浏览器自检 157 项，Edge CDP 冒烟通过。
 

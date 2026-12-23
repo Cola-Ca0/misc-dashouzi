@@ -1906,6 +1906,52 @@ console.log('\n== Crypto 工具箱 ==');
   let shortCrib = false;
   try { M.xorSolve('crib', { bytes: xct, crib: 'x' }); } catch (e) { shortCrib = true; }
   check('crib 过短报错', shortCrib);
+
+  // 对抗审查回归（v1.3 审查修掉的坑）
+  check('BPSW 拒绝强伪素数', !M.bisProbablePrime(1543267864443420616877677640751301n));
+  const rsPseudo = M.rsaSolve({ n: '1543267864443420616877677640751301', e: '65537', c: '123456789' });
+  check('伪素数不再冒充素数 n', !rsPseudo.ok && !rsPseudo.attempts.some(a => a.id === 'prime-n'));
+  const e3pem = '-----BEGIN PUBLIC KEY-----\nMCEwDQYJKoZIhvcNAQEBBQADEAAwDQIIDeC2y95GEqcCAQM=\n-----END PUBLIC KEY-----';
+  const rsPemE = M.rsaSolve({ pem: e3pem, e: '65537', c: '274625' });
+  check('PEM 的 e 覆盖表单默认 65537', rsPemE.ok && rsPemE.found.m === '65' && rsPemE.attempts.some(a => a.id === 'pem-e'));
+  const rs105 = M.rsaSolve({ n: '105', e: '65537', c: '32' });
+  check('多素因子 n 的 φ 按 ∏ pᵏ⁻¹(p−1)', rs105.ok && rs105.found.m === '2' && rs105.found.phi === '48');
+  const rsSq = M.rsaSolve({ n: '1000000014000000049', e: '65537', c: '750518391898168928' });
+  check('p=q 的平方 n：φ = p(p−1)', rsSq.ok && rsSq.found.phi === '1000000013000000042' && !!rsSq.found.m);
+  const rsWrongD = M.rsaSolve({ n: '3233', e: '17', d: '12345', c: '2790' });
+  check('错误 d 不屏蔽后续攻击', rsWrongD.ok && rsWrongD.found.m === '65');
+  const rsPqSwap = M.rsaSolve({ n: '1329227995787144829884882617100142491', e: '65537', p: '35184372088891', q: '37778931862957161709603', c: '844415487486190931545073899559481155' });
+  check('p、q 乘积不对时退回单因子', rsPqSwap.ok && rsPqSwap.found.m === '637101512092176953351952590203296288');
+  let rsP0 = null;
+  try { rsP0 = M.rsaSolve({ n: '3233', p: '0' }); } catch (e) { rsP0 = null; }
+  check('p=0 不再抛 RangeError', !!rsP0 && rsP0.attempts.some(a => a.id === 'known-pq' && a.status === 'failed'));
+  let negD = false;
+  try { M.rsaSolve({ n: '3233', e: '17', d: '-2753', c: '2790' }); } catch (e) { negD = /负数/.test(e.message); }
+  check('负数参数明确报错', negD);
+  let negInt = false;
+  try { M.rsaParsePem('-----BEGIN RSA PUBLIC KEY-----\nMAYCAYECAQM=\n-----END RSA PUBLIC KEY-----'); } catch (e) { negInt = /负整数/.test(e.message); }
+  check('DER 负 INTEGER 明确报错', negInt);
+  let encTradition = false;
+  try { M.rsaParsePem('-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,0011\n\nAAAA\n-----END RSA PRIVATE KEY-----'); } catch (e) { encTradition = /加密/.test(e.message); }
+  check('Proc-Type 加密 PEM 明确拒绝', encTradition);
+  const m105 = M.rsaMultiSolve('105 13 2\n33 13 31');
+  check('多组：多素因子行正确解密', m105.found.some(f => f.line === 1 && f.m === '2') && m105.found.some(f => f.line === 2 && f.m === '4'));
+  const mShared = M.rsaMultiSolve('5 17 2\n35 17 32');
+  check('多组：较小模数整除较大模数也能分解', mShared.found.some(f => f.line === 2 && f.m === '2'));
+  const xk23 = new TextEncoder().encode('KEY'.repeat(7) + 'KE');
+  const xp23 = 'The quick brown fox jumps over the lazy dog. Pack my box with five dozen liquor jugs. How vexingly quick daft zebras jump! '.repeat(10);
+  const xb23 = new TextEncoder().encode(xp23);
+  const xr23 = M.xorSolve('repeating', { bytes: Uint8Array.from(xb23, (b, i) => b ^ xk23[i % 23]) });
+  check('XOR 重复密钥不截断非约数周期', xr23.candidates[0].keyLength === 23 && xr23.candidates[0].text === xp23, xr23.candidates[0].keyLength + '');
+  const tpt = 'It was the best of times, it was the worst of times.';
+  const tkey = new TextEncoder().encode('TEST');
+  const tct = Uint8Array.from(new TextEncoder().encode(tpt), (b, i) => b ^ tkey[i % 4]);
+  const tcrib = M.xorSolve('crib', { bytes: tct, crib: 'It w' });
+  check('XOR crib 不把单字节巧合当周期', tcrib.candidates.some(c => c.keyAscii === 'TEST' && c.text === tpt));
+  const xOne = M.xorSolve('single', { bytes: Uint8Array.of(0x03) });
+  check('XOR 单字节短输入真钥仍在候选', xOne.candidates.some(c => c.key === 0x42));
+  const xDigits = M.xorSolve('single', { bytes: Uint8Array.from(new TextEncoder().encode('12345678'), b => b ^ 0x42) });
+  check('XOR 纯数字明文不被 -1e9 拖死', xDigits.candidates[0].key === 0x42 && xDigits.candidates[0].text === '12345678');
 }
 
 async function checkAsyncFeatures() {
@@ -1942,6 +1988,8 @@ async function checkAsyncFeatures() {
   check('希尔 3×3 固定向量与往返', hill3Enc.text === 'POH' && hill3Dec.text === 'ACT' && hill3Back.text.startsWith('HELLOWORLD'),
     hill3Enc.text + ' / ' + hill3Dec.text + ' / ' + hill3Back.text);
   check('railFence 已导出', typeof M.railFence === 'function' && M.railFence('WECRLTEERDSOEEFEAOCAIVDEN', 3, true) === 'WEAREDISCOVEREDFLEEATONCE');
+  const hillBad = await M.cipherApply({ algorithm: 'hill', key: '1,1,1,1', text: 'HELP', direction: 'encrypt' }).then(() => false, () => true);
+  check('希尔奇异矩阵拒绝加密', hillBad);
   const playfair = { algorithm: 'playfair', key: 'PLAYFAIR EXAMPLE' };
   const playfairEncrypted = await M.cipherApply({ ...playfair, direction: 'encrypt', text: 'Hide the gold in the tree stump' });
   const playfairDecrypted = await M.cipherApply({ ...playfair, direction: 'decrypt', text: 'BMODZBXDNABEKUDMUIXMMOUVIF' });

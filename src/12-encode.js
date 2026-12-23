@@ -1055,7 +1055,9 @@
     const dim = Math.sqrt(nums.length);
     let M = [];
     for (let r = 0; r < dim; r++) M.push(nums.slice(r * dim, r * dim + dim));
-    if (decrypt) M = invertMatrix26(M);
+    // 加密也要求矩阵可逆（否则得到的密文解不回来）；invertMatrix26 顺带做校验
+    M = invertMatrix26(M);
+    if (!decrypt) M = invertMatrix26(M);
     let s = text.replace(/[^a-z]/gi, '').toUpperCase();
     if (s.length % dim) {
       if (decrypt) throw new Error(`${dim}×${dim} 希尔密文长度须为 ${dim} 的倍数`);

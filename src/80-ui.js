@@ -3558,7 +3558,7 @@
       xorIn.placeholder = isFile ? '使用本机文件作为输入' : '粘贴密文……';
     }
     xorMode.addEventListener('change', syncXor);
-    xorFormat.addEventListener('change', () => { xorBytes = null; syncXor(); });
+    xorFormat.addEventListener('change', () => { xorBytes = null; xorFile.value = ''; syncXor(); });
     xorFile.addEventListener('change', async () => {
       const f = xorFile.files[0];
       if (!f) { xorBytes = null; return; }

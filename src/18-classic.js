@@ -162,9 +162,17 @@
     const syms = textSymbols(src);
     const n = syms.reduce((a, v) => a + (v === 26 ? 0 : 1), 0);
     if (n < 40) throw new Error('密文太短（至少 40 个英文字母；200 以上更可靠）');
-    const restarts = Math.max(1, o.restarts || 100);
-    // 总预算按「符号运算次数」封顶：短文本多迭代，长文本少迭代，耗时都约 0.5 秒
-    const iterations = Math.max(100, o.iterations || Math.min(10000, Math.floor(220000000 / (restarts * Math.max(1, n)))));
+    let restarts = Math.max(1, o.restarts || 100);
+    // 总预算按「符号运算次数」封顶（约 2.2e8）：短文本多迭代、长文本少迭代；迭代压到 200 还不够就直接减重启数
+    let iterations;
+    if (o.iterations) iterations = Math.max(1, o.iterations);
+    else {
+      iterations = Math.min(10000, Math.floor(220000000 / (restarts * Math.max(1, n))));
+      if (iterations < 200) {
+        iterations = 200;
+        restarts = Math.max(1, Math.floor(220000000 / (iterations * Math.max(1, n))));
+      }
+    }
     let seed = (o.seed == null ? 0x9e3779b9 : o.seed) >>> 0;
     const rnd = () => {
       seed ^= seed << 13; seed >>>= 0;
@@ -211,23 +219,34 @@
           const t2 = dec[a]; dec[a] = dec[b]; dec[b] = t2;
         }
       }
-      // 收尾：从最好映射出发做全对贪心（任意交换两字母，有改进就收），清掉退火留下的局部错位
-      dec = Uint8Array.from(bestMap);
-      cur = best;
+      results.push({ map: bestMap, score: best });
+    }
+    results.sort((a, b) => b.score - a.score);
+    // 收尾：按分数从高到低给每个映射做全对贪心（任意交换两字母，有改进就收），
+    // 总开销按符号运算次数封顶（约 6e7），长文本预算花完就停
+    const polishBudget = 60000000;
+    let polishUsed = 0;
+    for (let ri = 0; ri < results.length && polishUsed < polishBudget; ri++) {
+      const top = results[ri];
+      const dec = Uint8Array.from(top.map);
+      let cur = top.score;
       let improved = true;
-      while (improved) {
+      while (improved && polishUsed < polishBudget) {
         improved = false;
-        for (let a = 0; a < 26 && !improved; a++) {
+        outer: for (let a = 0; a < 26; a++) {
           for (let b = a + 1; b < 26; b++) {
             if (dec[a] === dec[b]) continue;
             const t = dec[a]; dec[a] = dec[b]; dec[b] = t;
             const sc = mapScore(syms, dec);
-            if (sc > cur) { cur = sc; best = sc; bestMap = Uint8Array.from(dec); improved = true; break; }
+            polishUsed += n;
+            if (sc > cur) { cur = sc; improved = true; break outer; }
             const t2 = dec[a]; dec[a] = dec[b]; dec[b] = t2;
+            if (polishUsed >= polishBudget) break outer;
           }
         }
       }
-      results.push({ map: bestMap, score: best });
+      top.map = dec;
+      top.score = cur;
     }
     results.sort((a, b) => b.score - a.score);
     const out = [], seen = new Set();
