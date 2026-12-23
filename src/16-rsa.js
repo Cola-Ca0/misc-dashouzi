@@ -416,7 +416,7 @@
 
     let n = parseBigInt(p.n, 'n');
     let e = parseBigInt(p.e, 'e');
-    const eExplicit = e != null;
+    let eKnown = e != null;
     let c = parseBigInt(p.c, 'c');
     let pf = parseBigInt(p.p, 'p');
     let qf = parseBigInt(p.q, 'q');
@@ -428,7 +428,7 @@
       try {
         const key = rsaParsePem(p.pem);
         if (n == null && key.n) n = BigInt(key.n);
-        if (e == null && key.e) e = BigInt(key.e);
+        if (e == null && key.e) { e = BigInt(key.e); eKnown = true; }
         if (d == null && key.d) d = BigInt(key.d);
         if (pf == null && key.p) pf = BigInt(key.p);
         if (qf == null && key.q) qf = BigInt(key.q);
@@ -440,7 +440,9 @@
       }
     }
     if (n == null) throw new Error('请填写 n（或粘贴 PEM 公钥 / 私钥）');
+    if (n <= 1n) throw new Error('n 必须大于 1');
     if (e == null) e = 65537n;
+    if (e < 2n) throw new Error('e 必须大于 1');
     add('params', '参数', 'success', `n 为 ${bBitLength(n)} 位 · e = ${e}` + (c != null ? ' · 给了 c' : ''));
 
     let factors = null, phi = null, dFound = d, m = null;
@@ -535,7 +537,7 @@
     let decryptOk = false;
     if (m == null && dFound != null && c != null) {
       const cand = bmodPow(c, dFound, n);
-      if (eExplicit) {
+      if (eKnown) {
         const ok = bmodPow(cand, e, n) === bmod(c, n);
         if (ok) { m = cand; decryptOk = true; add('decrypt', '解密 c', 'success', 'm = ' + m); }
         else add('decrypt', '解密 c', 'failed', '校验 m^e ≡ c 不通过（d 或 e 可能不对）');
@@ -595,6 +597,8 @@
           n = parseBigInt(parts[0], 'n'); e = parseBigInt(parts[1], 'e'); c = parseBigInt(parts[2], 'c');
         } else throw new Error('每行需要 n e c（或 n c）');
         if (n == null || e == null || c == null) throw new Error('n / e / c 不能为空');
+        if (n <= 1n) throw new Error('n 必须大于 1');
+        if (e < 2n) throw new Error('e 必须大于 1');
         rows.push({ line: i + 1, n, e, c, p: null, q: null, d: null, m: null });
       } catch (err) {
         add('parse', '解析', 'failed', '第 ' + (i + 1) + ' 行：' + (err.message || err));

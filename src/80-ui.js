@@ -339,6 +339,10 @@
         'if(d.kind==="cipher"){var c=await MDZ.cipherApply(d.params);',
         'self.postMessage({id:d.id,ok:true,result:c},c.bytes?[c.bytes.buffer]:[]);return;}',
         'if(d.kind==="cipher-stats"){self.postMessage({id:d.id,ok:true,result:MDZ.letterStatistics(d.text)});return;}',
+        'if(d.kind==="crypto-rsa"){self.postMessage({id:d.id,ok:true,result:MDZ.rsaSolve(d.params)});return;}',
+        'if(d.kind==="crypto-rsa-multi"){self.postMessage({id:d.id,ok:true,result:MDZ.rsaMultiSolve(d.text)});return;}',
+        'if(d.kind==="crypto-classic"){self.postMessage({id:d.id,ok:true,result:MDZ.classicSolve(d.method,d.params)});return;}',
+        'if(d.kind==="crypto-xor"){self.postMessage({id:d.id,ok:true,result:MDZ.xorSolve(d.mode,d.params)});return;}',
         'if(d.kind==="brute-codec"){var flag=MDZ.getFlagFormat();MDZ.setFlagFormat(d.flagFormat);',
         'try{self.postMessage({id:d.id,ok:true,result:MDZ.bruteDecode(d.text)});}finally{MDZ.setFlagFormat(flag);}return;}',
         'if(d.kind==="audio-spectrum"){var pcm=cached(d);pcm.value=pcm.value||MDZ.audioPCMValue(pcm);',
@@ -2555,7 +2559,7 @@
   }
 
   // ---------- 自检 ----------
-  function runSelftest() {
+  async function runSelftest() {
     M.setFlagFormat('flag{}');   // 自检按默认格式跑，不受侧栏设置影响
     const S = globalThis.SELFTEST || { units: [], fixtures: [] };
     const lines = [];
@@ -2632,6 +2636,24 @@
         const rg = M.analyze(shr, 'gif-shrunk.gif', {});
         check('GIF 多余行反推', !!rg.findings.find(x => x.type === 'gif_extra_rows'));
       }
+    }
+    {
+      check('bmodPow / biroot / bisProbablePrime', M.bmodPow(2n, 10n, 1000n) === 24n && M.biroot(27n, 3) === 3n && M.bisProbablePrime(1000003n));
+      const rr = M.rsaSolve({ n: '3233', e: '17', c: '2790' });
+      check('RSA 自动求解小例', rr.ok && rr.found.m === '65' && rr.found.d === '2753');
+      const pemFx = (S.fixtures || []).find(f => f.name === 'rsa_spki_public.pem');
+      if (pemFx) {
+        const pk = M.rsaParsePem(new TextDecoder().decode(M.b64decode(pemFx.b64)));
+        check('RSA PEM 解析', pk.n === '1000000016000000063' && pk.e === '65537');
+      }
+      const vv = M.classicSolve('vigenere', { text: 'Tx iof elq prdx at gtqqg, ve amg gsi icedx at gtqqg, ve amg gsi mur zj iwfosy, wg hee hup ess bq jacytwtbrdw, uh jlw fvr ptaqu zj nsytir, wg hee hup ibcps sr wanvqrhwmfm, ve amg gsi esndsz cs Wmsvg, tx iof elq grlwab bq Hmfxyieg, ve amg gsi edetrs cs ssbs, ve amg gsi iwaeid cs oiedntv.' });
+      check('维吉尼亚自动求解', vv.candidates[0].key === 'LEMON');
+      const xs = M.xorSolve('single', { bytes: Uint8Array.from(new TextEncoder().encode('It was the best of times, it was the worst of times.'), b => b ^ 0x42) });
+      check('XOR 单字节自动', xs.candidates[0].key === 0x42);
+      const h3 = await M.cipherApply({ algorithm: 'hill', key: '6,24,1,13,16,10,20,17,15', text: 'ACT', direction: 'encrypt' });
+      const bf = await M.cipherApply({ algorithm: 'beaufort', key: 'FORTIFICATION', text: 'DEFENDTHEEASTWALLOFTHECASTLE', direction: 'encrypt' });
+      const ak = await M.cipherApply({ algorithm: 'autokey', key: 'QUEENLY', text: 'ATTACKATDAWN', direction: 'encrypt' });
+      check('Hill 3×3 / Beaufort / Autokey', h3.text === 'POH' && bf.text === 'CKMPVCPVWPIWUJOGIUAPVWRIWUUK' && ak.text === 'QNXEPVYTWTWP');
     }
     for (const u of S.units || []) {
       if (u.kind === 'inflate') {
@@ -3217,7 +3239,9 @@
     const keyFields = {
       caesar: ['位移', '例如 3'], vigenere: ['密钥', '例如 LEMON'], affine: ['密钥 a,b', '例如 5,8'],
       'rail-fence': ['栅栏行数', '例如 3'], xor: ['密钥（Hex）', '例如 1a2b'],
-      columnar: ['列置换密钥', '例如 ZEBRAS'], playfair: ['Playfair 密钥', '例如 MONARCHY'], hill: ['矩阵 a,b,c,d', '例如 3,3,2,5']
+      columnar: ['列置换密钥', '例如 ZEBRAS'], playfair: ['Playfair 密钥', '例如 MONARCHY'],
+      hill: ['矩阵（4 或 9 个数）', '例如 3,3,2,5 或 6,24,1,13,16,10,20,17,15'],
+      beaufort: ['Beaufort 密钥', '例如 FORTIFICATION'], autokey: ['自动密钥种子', '例如 QUEENLY']
     };
     let last = null;
     let busy = false;
@@ -3226,6 +3250,9 @@
       encoding.hidden = cipher;
       encodingTab.setAttribute('aria-pressed', String(!cipher));
       cipherTab.setAttribute('aria-pressed', String(cipher));
+      const cryptoTab = $('#codec-mode-crypto'), cryptoPane = $('#codec-crypto');
+      if (cryptoPane) cryptoPane.hidden = true;
+      if (cryptoTab) cryptoTab.setAttribute('aria-pressed', 'false');
     }
     encodingTab.addEventListener('click', () => view(false));
     cipherTab.addEventListener('click', () => view(true));
@@ -3255,7 +3282,7 @@
       if (hint) hint.textContent = ['columnar', 'playfair', 'hill'].includes(alg.value)
         ? '只处理英文字母：空格、数字和标点会被丢弃。'
         : alg.value === 'rail-fence' ? '保留空格、数字和标点。'
-        : ['caesar', 'vigenere', 'affine'].includes(alg.value) ? '只变换英文字母，其他字符原样保留。' : '';
+        : ['caesar', 'vigenere', 'affine', 'beaufort', 'autokey'].includes(alg.value) ? '只变换英文字母，其他字符原样保留。' : '';
       file.hidden = !isFile;
       input.disabled = isFile;
       stats.disabled = isFile;
@@ -3366,6 +3393,230 @@
     sync();
   }
 
+  // ---------- Crypto 求解 ----------
+  function bindCrypto() {
+    const root = $('#codec-crypto');
+    if (!root) return;
+    const modes = { encoding: $('#codec-mode-encoding'), cipher: $('#codec-mode-cipher'), crypto: $('#codec-mode-crypto') };
+    const views = { encoding: $('#codec-encoding'), cipher: $('#codec-cipher'), crypto: root };
+    const subs = { rsa: $('#crypto-sub-rsa'), classic: $('#crypto-sub-classic'), xor: $('#crypto-sub-xor') };
+    const subViews = { rsa: $('#crypto-rsa'), classic: $('#crypto-classic'), xor: $('#crypto-xor') };
+    let curSub = 'rsa';
+    function showMode(mode) {
+      for (const k of Object.keys(views)) {
+        if (views[k]) views[k].hidden = k !== mode;
+        if (modes[k]) modes[k].setAttribute('aria-pressed', String(k === mode));
+      }
+    }
+    function showSub(sub) {
+      curSub = sub;
+      for (const k of Object.keys(subViews)) {
+        subViews[k].hidden = k !== sub;
+        subs[k].setAttribute('aria-pressed', String(k === sub));
+      }
+    }
+    modes.crypto.addEventListener('click', () => { showMode('crypto'); showSub(curSub); });
+    subs.rsa.addEventListener('click', () => showSub('rsa'));
+    subs.classic.addEventListener('click', () => showSub('classic'));
+    subs.xor.addEventListener('click', () => showSub('xor'));
+
+    const noteSet = (el, text, bad) => { if (!el) return; el.textContent = text || ''; el.style.color = bad ? 'var(--danger)' : ''; };
+    const STATUS_ICON = { success: '✓', failed: '✗', skipped: '—' };
+    function renderAttempts(list) {
+      return (list || []).map(a =>
+        `<div class="rsa-attempt ${esc(a.status || '')}"><b>${esc(a.label || a.id || '')}</b> <span class="rsa-status">${STATUS_ICON[a.status] || ''}</span>` +
+        (a.detail ? `<pre>${esc(a.detail)}</pre>` : '') + '</div>').join('');
+    }
+    function copyRow(box, key, value) {
+      const idx = box._copy.push(String(value)) - 1;
+      return `<div class="rsa-row"><span class="rsa-key">${esc(key)}</span><code>${esc(value)}</code>` +
+        `<button class="mini" type="button" data-copy-index="${idx}">复制</button></div>`;
+    }
+    function renderFound(box, title, fields) {
+      const rows = fields.filter(f => f[1] != null && f[1] !== '');
+      if (!rows.length) return '';
+      return `<div class="rsa-found"><b>${esc(title)}</b>` + rows.map(f => copyRow(box, f[0], f[1])).join('') + '</div>';
+    }
+    function bindCopy(box, note) {
+      box.addEventListener('click', e => {
+        const btn = e.target.closest && e.target.closest('[data-copy-index]');
+        if (!btn || !box._copy) return;
+        const v = box._copy[Number(btn.dataset.copyIndex)];
+        if (v != null) copyText(v).then(ok => noteSet(note, ok ? '已复制' : '复制失败：浏览器不给剪贴板权限', !ok));
+      });
+    }
+
+    // RSA 工具箱
+    const rsaForm = $('#crypto-rsa'), rsaNote = $('#rsa-note'), rsaResults = $('#rsa-results');
+    let rsaBusy = false;
+    bindCopy(rsaResults, rsaNote);
+    rsaForm.addEventListener('submit', async e => {
+      e.preventDefault();
+      if (rsaBusy) return;
+      const params = Object.fromEntries(new FormData(rsaForm));
+      rsaBusy = true;
+      const btn = $('#rsa-run');
+      btn.disabled = true;
+      noteSet(rsaNote, '求解中…');
+      rsaResults._copy = [];
+      rsaResults.replaceChildren();
+      try {
+        const r = await submitWorker(ensureWorker(), { kind: 'crypto-rsa', params }, () => M.rsaSolve(params), 30000);
+        rsaResults._copy = [];
+        rsaResults.innerHTML = renderAttempts(r.attempts) +
+          renderFound(rsaResults, '结果', [['p', r.found.p], ['q', r.found.q], ['d', r.found.d], ['φ(n)', r.found.phi],
+            ['m', r.found.m], ['hex', r.found.hex], ['text', r.found.text], ['PKCS#1 v1.5', r.found.pkcs1]]);
+        noteSet(rsaNote, r.ok ? '已求解' : '没有解出明文（看下面每条尝试的原因）', !r.ok);
+      } catch (err) {
+        noteSet(rsaNote, err.message || String(err), true);
+      } finally {
+        rsaBusy = false;
+        btn.disabled = false;
+      }
+    });
+
+    const multiRun = $('#rsa-multi-run'), multiNote = $('#rsa-multi-note'), multiResults = $('#rsa-multi-results');
+    let multiBusy = false;
+    bindCopy(multiResults, multiNote);
+    multiRun.addEventListener('click', async () => {
+      if (multiBusy) return;
+      const text = $('#rsa-multi-in').value;
+      if (!text.trim()) { noteSet(multiNote, '请填写多组 n e c', true); return; }
+      multiBusy = true;
+      multiRun.disabled = true;
+      noteSet(multiNote, '分析中…');
+      multiResults._copy = [];
+      multiResults.replaceChildren();
+      try {
+        const r = await submitWorker(ensureWorker(), { kind: 'crypto-rsa-multi', text }, () => M.rsaMultiSolve(text), 30000);
+        multiResults._copy = [];
+        const foundHtml = (r.found || []).map(f => renderFound(multiResults, '第 ' + f.line + ' 行', [
+          ['text', f.text], ['m', f.m], ['hex', f.hex], ['p', f.p], ['q', f.q], ['d', f.d]
+        ])).join('');
+        multiResults.innerHTML = renderAttempts(r.attempts) + foundHtml;
+        noteSet(multiNote, (r.found || []).length ? `解出 ${r.found.length} 行` : '没有解出明文', !(r.found || []).length);
+      } catch (err) {
+        noteSet(multiNote, err.message || String(err), true);
+      } finally {
+        multiBusy = false;
+        multiRun.disabled = false;
+      }
+    });
+
+    // 古典求解
+    const classicForm = $('#crypto-classic'), classicNote = $('#classic-note'), classicRes = $('#classic-results');
+    const classicIn = $('#classic-in'), classicOut = $('#classic-out');
+    let classicBusy = false;
+    classicForm.addEventListener('submit', async e => {
+      e.preventDefault();
+      if (classicBusy) return;
+      const method = $('#classic-method').value;
+      const text = classicIn.value;
+      if (!text.trim()) { noteSet(classicNote, '请粘贴密文', true); return; }
+      classicBusy = true;
+      $('#classic-run').disabled = true;
+      noteSet(classicNote, '求解中…');
+      classicRes._list = null;
+      classicRes.replaceChildren();
+      try {
+        const r = await submitWorker(ensureWorker(), { kind: 'crypto-classic', method, params: { text } },
+          () => M.classicSolve(method, { text }), 30000);
+        const list = r.candidates || [];
+        classicRes._list = list;
+        classicRes.innerHTML = list.length ? list.map((c, i) =>
+          `<div class="codec-hit" data-hit="${i}"><span class="kind">${esc(c.key)}</span>` +
+          `<span class="score">${Number(c.score).toFixed(1)}</span><pre>${esc(String(c.text).slice(0, 400))}</pre></div>`
+        ).join('') : '<div class="cp-note">没有候选。</div>';
+        noteSet(classicNote, `得到 ${list.length} 条候选，点一条填到右边`);
+      } catch (err) {
+        noteSet(classicNote, err.message || String(err), true);
+      } finally {
+        classicBusy = false;
+        $('#classic-run').disabled = false;
+      }
+    });
+    classicRes.addEventListener('click', e => {
+      const hit = e.target.closest && e.target.closest('.codec-hit');
+      if (!hit || !classicRes._list) return;
+      const c = classicRes._list[Number(hit.dataset.hit)];
+      if (!c) return;
+      classicOut.value = c.text;
+      noteSet(classicNote, '已载入候选：密钥 ' + c.key);
+    });
+
+    // XOR 破解
+    const xorForm = $('#crypto-xor'), xorNote = $('#xor-note'), xorRes = $('#xor-results');
+    const xorIn = $('#xor-in'), xorOut = $('#xor-out'), xorMode = $('#xor-mode'), xorFormat = $('#xor-format');
+    const xorCrib = $('#xor-crib'), xorFile = $('#xor-file');
+    let xorBytes = null, xorBusy = false;
+    function syncXor() {
+      const isCrib = xorMode.value === 'crib';
+      xorCrib.hidden = !isCrib;
+      const isFile = xorFormat.value === 'file';
+      xorFile.hidden = !isFile;
+      xorIn.disabled = isFile;
+      xorIn.placeholder = isFile ? '使用本机文件作为输入' : '粘贴密文……';
+    }
+    xorMode.addEventListener('change', syncXor);
+    xorFormat.addEventListener('change', () => { xorBytes = null; syncXor(); });
+    xorFile.addEventListener('change', async () => {
+      const f = xorFile.files[0];
+      if (!f) { xorBytes = null; return; }
+      try {
+        xorBytes = new Uint8Array(await f.arrayBuffer());
+        noteSet(xorNote, `已读入 ${xorBytes.length} 字节：${f.name}`);
+      } catch (err) { xorBytes = null; noteSet(xorNote, '读取文件失败', true); }
+    });
+    xorForm.addEventListener('submit', async e => {
+      e.preventDefault();
+      if (xorBusy) return;
+      const mode = xorMode.value;
+      const params = { format: xorFormat.value };
+      if (xorFormat.value === 'file') {
+        if (!xorBytes) { noteSet(xorNote, '请选择本机文件', true); return; }
+        params.bytes = xorBytes;
+      } else params.text = xorIn.value;
+      if (mode === 'crib') params.crib = xorCrib.value;
+      xorBusy = true;
+      $('#xor-run').disabled = true;
+      noteSet(xorNote, '求解中…');
+      xorRes._list = null;
+      xorRes.replaceChildren();
+      try {
+        const r = await submitWorker(ensureWorker(), { kind: 'crypto-xor', mode, params },
+          () => M.xorSolve(mode, params), 30000);
+        const list = r.candidates || [];
+        xorRes._list = list;
+        const hits = list.map((c, i) => {
+          const keyLabel = mode === 'single' ? ('key 0x' + c.keyHex)
+            : (c.keyAscii ? ('key ' + c.keyAscii + ' (0x' + c.keyHex + ')') : ('key 0x' + c.keyHex));
+          const meta = (c.offset != null ? '偏移 ' + c.offset + ' · ' : '') + keyLabel + (c.keyLength ? ' · 长度 ' + c.keyLength : '');
+          return `<div class="codec-hit" data-hit="${i}"><span class="kind">${esc(meta)}</span>` +
+            `<span class="score">${Number(c.score).toFixed(1)}</span><pre>${esc(String(c.text || '').slice(0, 400))}</pre></div>`;
+        }).join('');
+        const frags = (r.fragments || []).map(f =>
+          `<div class="codec-hit frag"><span class="kind">偏移 ${f.offset} · 密钥片段 0x${esc(f.keyHex)}` +
+          `${f.keyAscii ? ' (' + esc(f.keyAscii) + ')' : ''}</span></div>`).join('');
+        xorRes.innerHTML = hits + frags || '<div class="cp-note">没有候选。</div>';
+        noteSet(xorNote, `得到 ${list.length} 条候选` + ((r.fragments || []).length ? `、${r.fragments.length} 个密钥片段` : '') + (hits ? '，点一条填到右边' : ''));
+      } catch (err) {
+        noteSet(xorNote, err.message || String(err), true);
+      } finally {
+        xorBusy = false;
+        $('#xor-run').disabled = false;
+      }
+    });
+    xorRes.addEventListener('click', e => {
+      const hit = e.target.closest && e.target.closest('.codec-hit');
+      if (!hit || !xorRes._list || hit.dataset.hit == null) return;
+      const c = xorRes._list[Number(hit.dataset.hit)];
+      if (!c) return;
+      xorOut.value = c.text || '';
+      noteSet(xorNote, '已载入候选');
+    });
+    syncXor();
+  }
+
   // ---------- 版本说明 ----------
   function renderAbout() {
     const box = $('#pane-about');
@@ -3430,6 +3681,7 @@
     bindViews();
     bindCodec();
     bindCipher();
+    bindCrypto();
     bindNodeEditor();
     $('#analyze').addEventListener('click', () => {
       if (!state.busy) runCurrentAnalysis();

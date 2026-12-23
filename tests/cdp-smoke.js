@@ -648,6 +648,57 @@ function zeroBmp() {
     if (!await ev(`document.querySelector('#cipher-hint').textContent.includes('空格')`)) throw new Error('古典密码没有标注非字母处理');
     const dispatched = await ev(`supplementJobs.map(j => j.kind)`);
     if (!['audio-spectrum', 'brute-codec', 'hex-search'].every(k => dispatched.includes(k))) throw new Error('缺少 Worker 任务：' + JSON.stringify(dispatched));
+    // Crypto 求解：第三模式 + RSA / 古典 / XOR 三个子页
+    await ev(`(() => {
+      document.querySelector('#codec-mode-crypto').click();
+      document.querySelector('#rsa-n').value = '3233';
+      document.querySelector('#rsa-e').value = '17';
+      document.querySelector('#rsa-c').value = '2790';
+      document.querySelector('#rsa-run').click();
+    })()`);
+    if (!await waitFor(`document.querySelector('#rsa-results .rsa-found') && document.querySelector('#rsa-results').textContent.includes('65')`)) {
+      throw new Error('Crypto RSA 求解失败：' + await ev(`document.querySelector('#rsa-note').textContent`));
+    }
+    const rsaState = await ev(`({
+      shown: getComputedStyle(document.querySelector('#codec-crypto')).display !== 'none',
+      text: document.querySelector('#rsa-results').textContent
+    })`);
+    if (!rsaState.shown || !rsaState.text.includes('2753')) throw new Error('Crypto RSA 面板异常：' + JSON.stringify(rsaState));
+    await ev(`(() => {
+      document.querySelector('#crypto-sub-classic').click();
+      document.querySelector('#classic-method').value = 'caesar';
+      document.querySelector('#classic-in').value = 'PA DHZ AOL ILZA VM APTLZ';
+      document.querySelector('#classic-run').click();
+    })()`);
+    if (!await waitFor(`document.querySelectorAll('#classic-results .codec-hit').length > 0`)) {
+      throw new Error('Crypto 古典求解失败：' + await ev(`document.querySelector('#classic-note').textContent`));
+    }
+    await ev(`document.querySelector('#classic-results .codec-hit').click()`);
+    if (!await ev(`document.querySelector('#classic-out').value === 'IT WAS THE BEST OF TIMES'`)) throw new Error('Crypto 古典候选载入失败');
+    await ev(`(() => {
+      document.querySelector('#crypto-sub-xor').click();
+      document.querySelector('#xor-mode').value = 'single';
+      document.querySelector('#xor-format').value = 'hex';
+      const bytes = new TextEncoder().encode('It was the best of times, it was the worst of times.');
+      document.querySelector('#xor-in').value = Array.from(bytes, b => (b ^ 0x42).toString(16).padStart(2, '0')).join('');
+      document.querySelector('#xor-run').click();
+    })()`);
+    if (!await waitFor(`document.querySelectorAll('#xor-results .codec-hit').length > 0`)) {
+      throw new Error('Crypto XOR 求解失败：' + await ev(`document.querySelector('#xor-note').textContent`));
+    }
+    await ev(`document.querySelector('#xor-results .codec-hit').click()`);
+    if (!await ev(`document.querySelector('#xor-out').value.startsWith('It was the best of times')`)) throw new Error('Crypto XOR 候选载入失败');
+    const cryptoDispatched = await ev(`supplementJobs.map(j => j.kind)`);
+    extra.crypto = await ev(`({
+      rsaNote: document.querySelector('#rsa-note').textContent,
+      classicKey: document.querySelector('#classic-results .codec-hit .kind').textContent,
+      xorHead: document.querySelector('#xor-out').value.slice(0, 24)
+    })`);
+    extra.crypto.dispatched = cryptoDispatched.filter(k => k.indexOf('crypto-') === 0);
+    if (extra.crypto.classicKey !== '7' || !extra.crypto.xorHead.startsWith('It was the')
+      || !['crypto-rsa', 'crypto-classic', 'crypto-xor'].every(k => cryptoDispatched.includes(k))) {
+      throw new Error('Crypto 结果或 Worker 分派异常：' + JSON.stringify(extra.crypto));
+    }
     await ev(`document.querySelector('#codec-mode-encoding').click()`);
     await ev(`document.querySelector('#viewtabs [data-view="analysis"]').click()`);
 
@@ -957,6 +1008,19 @@ function zeroBmp() {
     })()`);
     if (!await waitFor(`document.querySelector('#cipher-out').value === 'def'`)) throw new Error('Worker 不可用时密码工具没有回退主线程：' + await ev(`document.querySelector('#cipher-note').textContent`));
     extra.workerFallbackTools = true;
+    // Worker 已死：Crypto 求解也要走主线程回退
+    await ev(`(() => {
+      document.querySelector('#codec-mode-crypto').click();
+      document.querySelector('#crypto-sub-rsa').click();
+      document.querySelector('#rsa-n').value = '3233';
+      document.querySelector('#rsa-e').value = '17';
+      document.querySelector('#rsa-c').value = '2790';
+      document.querySelector('#rsa-run').click();
+    })()`);
+    if (!await waitFor(`document.querySelector('#rsa-results .rsa-found') && document.querySelector('#rsa-results').textContent.includes('65')`, 10000)) {
+      throw new Error('Worker 不可用时 Crypto 没有回退主线程：' + await ev(`document.querySelector('#rsa-note').textContent`));
+    }
+    extra.workerFallbackCrypto = true;
     await ev(`document.querySelector('#viewtabs [data-view="analysis"]').click()`);
 
     console.log('PASS cdp-smoke:', JSON.stringify(Object.assign({}, diag, { selftest: diagSelf, zoom, batch: bd, active, diff: diffDiag, diffMode, zero: zd, cap: cd, media, extra })));

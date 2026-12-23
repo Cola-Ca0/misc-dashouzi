@@ -109,6 +109,7 @@
       <div class="codecbar" aria-label="工具箱模式">
         <button class="mini" id="codec-mode-encoding" type="button" aria-pressed="true">编码工具</button>
         <button class="mini" id="codec-mode-cipher" type="button" aria-pressed="false">加密 / 解密</button>
+        <button class="mini" id="codec-mode-crypto" type="button" aria-pressed="false">Crypto 求解</button>
       </div>
       <div class="codec-mode" id="codec-encoding">
       <div class="codecbar">
@@ -132,7 +133,7 @@
       <form class="codec-mode cipher-panel" id="codec-cipher" hidden>
         <fieldset class="cipher-options">
           <label>算法 <select name="algorithm" id="cipher-algorithm">
-            <optgroup label="古典"><option value="caesar">凯撒</option><option value="vigenere">维吉尼亚</option><option value="affine">仿射</option><option value="rail-fence">栅栏（折返）</option><option value="columnar">列置换</option><option value="playfair">Playfair</option><option value="hill">希尔（2×2）</option></optgroup>
+            <optgroup label="古典"><option value="caesar">凯撒</option><option value="vigenere">维吉尼亚</option><option value="affine">仿射</option><option value="rail-fence">栅栏（折返）</option><option value="columnar">列置换</option><option value="playfair">Playfair</option><option value="hill">希尔（2×2 / 3×3）</option><option value="beaufort">Beaufort</option><option value="autokey">自动密钥（Autokey）</option></optgroup>
             <optgroup label="字节 / AES"><option value="xor">字节 XOR</option><option>AES-GCM</option><option>AES-CBC</option><option>AES-CTR</option></optgroup>
           </select></label>
           <label>操作 <select name="direction" id="cipher-direction"><option value="encrypt">加密</option><option value="decrypt">解密</option></select></label>
@@ -177,6 +178,115 @@
           <pre id="cipher-stats-text"></pre>
         </section>
       </form>
+      <div class="codec-mode crypto-panel" id="codec-crypto" hidden>
+        <div class="codecbar" aria-label="Crypto 子页">
+          <button class="mini" id="crypto-sub-rsa" type="button" aria-pressed="true">RSA 工具箱</button>
+          <button class="mini" id="crypto-sub-classic" type="button" aria-pressed="false">古典求解</button>
+          <button class="mini" id="crypto-sub-xor" type="button" aria-pressed="false">XOR 破解</button>
+          <span class="spacer"></span>
+          <span class="cp-note">全部在本机算，不需要 companion；数字支持十进制与 0x 十六进制。</span>
+        </div>
+
+        <form class="codec-mode crypto-mode" id="crypto-rsa" autocomplete="off">
+          <fieldset class="cipher-options">
+            <label>n（必填）
+              <textarea id="rsa-n" name="n" rows="2" spellcheck="false" placeholder="十进制或 0x…"></textarea>
+            </label>
+            <label>e
+              <input id="rsa-e" name="e" type="text" value="65537" spellcheck="false" placeholder="默认 65537">
+            </label>
+            <label>c
+              <textarea id="rsa-c" name="c" rows="2" spellcheck="false" placeholder="密文（可留空，只求因子 / d）"></textarea>
+            </label>
+          </fieldset>
+          <details>
+            <summary>更多参数（p、q、d、dp、dq）</summary>
+            <fieldset class="cipher-options">
+              <label>p <textarea id="rsa-p" name="p" rows="1" spellcheck="false"></textarea></label>
+              <label>q <textarea id="rsa-q" name="q" rows="1" spellcheck="false"></textarea></label>
+              <label>d <textarea id="rsa-d" name="d" rows="1" spellcheck="false"></textarea></label>
+              <label>dp <textarea id="rsa-dp" name="dp" rows="1" spellcheck="false"></textarea></label>
+              <label>dq <textarea id="rsa-dq" name="dq" rows="1" spellcheck="false"></textarea></label>
+            </fieldset>
+          </details>
+          <details>
+            <summary>PEM 公钥 / 私钥（可选，自动填进上面的参数）</summary>
+            <fieldset class="cipher-options">
+              <label>PEM（SPKI / PKCS#1 / PKCS#8）
+                <textarea id="rsa-pem" name="pem" rows="4" spellcheck="false" placeholder="-----BEGIN PUBLIC KEY-----"></textarea>
+              </label>
+            </fieldset>
+          </details>
+          <div class="codecbar">
+            <button class="btn mini" id="rsa-run" type="submit">自动求解</button>
+            <span class="cp-note" id="rsa-note" role="status"></span>
+          </div>
+          <div class="codec-results" id="rsa-results"></div>
+          <details>
+            <summary>多组攻击（每行 n e c，e 可省）</summary>
+            <fieldset class="cipher-options">
+              <label>多组参数
+                <textarea id="rsa-multi-in" rows="4" spellcheck="false" placeholder="n1 e1 c1&#10;n2 e2 c2"></textarea>
+              </label>
+            </fieldset>
+            <div class="codecbar">
+              <button class="btn mini" id="rsa-multi-run" type="button">多组分析</button>
+              <span class="cp-note" id="rsa-multi-note" role="status"></span>
+            </div>
+            <div class="codec-results" id="rsa-multi-results"></div>
+          </details>
+        </form>
+
+        <form class="codec-mode crypto-mode" id="crypto-classic" hidden>
+          <div class="codecbar">
+            <label>方法
+              <select id="classic-method">
+                <option value="vigenere">维吉尼亚（自动）</option>
+                <option value="substitution">单表替换（爬山）</option>
+                <option value="caesar">凯撒（穷举）</option>
+                <option value="affine">仿射（穷举）</option>
+                <option value="rail-fence">栅栏（穷举）</option>
+              </select>
+            </label>
+            <button class="btn mini" id="classic-run" type="submit">求解</button>
+            <span class="cp-note" id="classic-note" role="status"></span>
+          </div>
+          <div class="codecgrid">
+            <textarea id="classic-in" spellcheck="false" placeholder="粘贴密文……只处理英文字母，非字母原样保留"></textarea>
+            <textarea id="classic-out" spellcheck="false" readonly placeholder="点候选填到这里"></textarea>
+          </div>
+          <div class="codec-results" id="classic-results"></div>
+        </form>
+
+        <form class="codec-mode crypto-mode" id="crypto-xor" hidden>
+          <div class="codecbar">
+            <label>模式
+              <select id="xor-mode">
+                <option value="single">单字节自动</option>
+                <option value="repeating">重复密钥自动</option>
+                <option value="crib">crib-drag（已知明文）</option>
+              </select>
+            </label>
+            <label>输入
+              <select id="xor-format">
+                <option value="utf8">UTF-8</option>
+                <option value="hex">Hex</option>
+                <option value="base64">Base64</option>
+                <option value="file">本机文件</option>
+              </select>
+            </label>
+            <input id="xor-file" type="file" hidden>
+            <input id="xor-crib" type="text" placeholder="已知明文片段（crib）" spellcheck="false" hidden>
+            <button class="btn mini" id="xor-run" type="submit">求解</button>
+            <span class="cp-note" id="xor-note" role="status"></span>
+          </div>
+          <div class="codecgrid">
+            <textarea id="xor-in" spellcheck="false" placeholder="粘贴密文……"></textarea>
+            <textarea id="xor-out" spellcheck="false" readonly placeholder="点候选填到这里"></textarea>
+          </div>
+          <div class="codec-results" id="xor-results"></div>
+        </form>
+      </div>
     </div>
     <aside class="pv" id="pv">
       <div class="pv-head">
