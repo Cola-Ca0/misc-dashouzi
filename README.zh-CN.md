@@ -1,4 +1,4 @@
-# misc大手子 v1.2.1
+# misc大手子 v1.3.0
 
 [English](README.md) · **中文**
 
@@ -127,7 +127,7 @@
 - 编码工具页（纯本机，不需要 companion）：Base16/32/36/45/58/58Check/62/64/64URL/85/85(IPv6)/Z85/91/92/100、二/八/十进制字节、URL、HTML、Quoted-Printable、Unicode 转义、UUencode、ROT13/47、Atbash、摩斯、培根、A1Z26，全部可编可解；Base 系列按编号排序，默认选中 Base64 解码
 - 「加密 / 解密」支持凯撒、维吉尼亚、仿射、折返栅栏、字节 XOR 和 AES-GCM/CBC/CTR。字节算法可读取 UTF-8、Hex、Base64 和本机文件，加密与解密均可下载完整结果。AES 使用浏览器内置 Web Crypto，密钥、IV、计数器和 AAD 用 Hex。GCM 的认证标签在密文末尾，CBC 使用 PKCS#7 填充。
 - GCM 解密可另填独立 Tag。加密后可复制 Tag，并选择下载分离后的密文。CBC/CTR 的「OpenSSL enc 口令」支持 PBKDF2、可配置摘要与迭代次数，以及 `Salted__` 封装或手填独立盐。
-- 古典密码另含列置换、Playfair（I/J 合并）、希尔（2×2 矩阵）。字母统计可复制英文字母计数、频率和重合指数。
+- 古典密码另含列置换、Playfair（I/J 合并）、希尔（2×2 / 3×3）、Beaufort、自动密钥（Autokey）。字母统计可复制英文字母计数、频率和重合指数。
 - 自定义 Base 表：任意 2–94 字符字母表；2/4/8/16/32/64 字符走位流，其它长度走大整数
 - 编码爆破：全部解码器 + ROT1–25/Atbash + 6 张常见换表 + 两层组合 + 三层自动链，按可读性与 flag 命中排序。Worker 执行，每次最多 16 Ki 字符。
 - 自动解码链：最多 3 层；`rot13` / `rot47` / `atbash` 作为显式变换不进自动链
@@ -136,6 +136,12 @@
 - 二维码：1–40 版、L/M/Q/H、数字/字母/字节/汉字，旋转图也能读
 - 画字检测：位平面里的"少数派"像素聚类后裁成黑白图（直接读，不做 OCR）
 - 频域：2D FFT 幅度谱 + 前 6 个峰值（网格水印 / 周期噪声）
+
+**Crypto 求解**
+- RSA 工具箱：填 `n / e / c`（十进制或 `0x`），可展开 `p、q、d、dp、dq`，或粘贴 PEM（SPKI / PKCS#1 / PKCS#8，公钥私钥都认）。自动按序尝试：已知 p/q → dp/dq 泄露 → 小 e 开方 → Wiener → 小素数试除 / 完全平方 / Fermat / Pollard rho / Pollard p−1 → n 为素数；有因子就求 d 并解密（PKCS#1 v1.5 顺手剥壳）。每条尝试都写明成功或失败原因
+- RSA 多组攻击（每行 `n e c`，e 可省）：共享素因子（两两 gcd）、共模攻击、广播攻击（CRT + e 次开方）
+- 古典求解：维吉尼亚自动（1–20 每个钥长都解，每列卡方选位移，英文评分排序）、单表替换（模拟退火爬山 + 全对贪心收尾，固定种子可复现）、凯撒 / 仿射 / 栅栏穷举；四字母组频率表保留词边界（`src/17-quadgrams.js`，`tools/gen-quadgrams.py` 生成）
+- XOR 破解：单字节自动（0–255，flag 命中加权）、重复密钥自动（归一化 Hamming 排钥长 → 每列单字节）、crib-drag 已知明文（滑窗得密钥片段 → 最小周期 → 整段解密）；输入支持 UTF-8 / Hex / Base64 / 本机文件
 
 **节点编辑器 / 校验工坊**
 - Blender 式节点图（15 种节点、拖拽连线、输出 PNG/BMP），来源含 GIF/APNG 帧与频域图
@@ -251,6 +257,10 @@ src/12-encode.js    编码侦探与解码链
 src/13-lzma.js      LZMA 单独格式解压（纯 JS）
 src/14-qr.js        二维码解码
 src/15-bar.js       EAN-13 / EAN-8 / Code128 / Code39
+src/16-rsa.js       RSA 工具箱：BigInt 数学、攻击、PEM/DER
+src/17-quadgrams.js 四字母组频率表（生成产物，tools/gen-quadgrams.py）
+src/18-classic.js   英文适应度与古典自动求解
+src/19-xor.js       XOR 自动破解
 src/20-png.js       PNG chunk/解码/尺寸恢复/修复/审计
 src/30-jpeg.js      JPEG 段/EXIF/缩略图/审计
 src/40-bmp.js       BMP 头/夹缝/像素解码
@@ -288,8 +298,11 @@ companion.py        可选的本地工具桥（stdlib，仅回环）
 - 分数阈值是经验值，误报/漏报都可能在；报告保留原始偏移与证据，便于复核。
 - 画在图里的明文（含位平面里画的字）不做 OCR：这类要看位平面查看器/图像预览自己读。
 - 一维条码只处理正拍/扫描件（水平或竖直 90°），倾斜、透视、严重模糊的读不出；EAN-13/EAN-8/Code128/Code39 四种，其余码制（ITF、Codabar、PDF417 等）不做。
+- Crypto：RSA 不做 Coppersmith/LLL、加密 PEM、DSA/ECC；PRNG 恢复（LCG/MT19937）与哈希长度扩展未做。分解类攻击受迭代上限约束（rho ≤ 200000 步、p−1 B = 10000、Fermat ≤ 100000 步），超出会在尝试里明确标失败。
 
 ## 版本
+
+v1.3.0（2026-12-23）— Crypto 工具箱：新增「Crypto 求解」模式（RSA 工具箱自动攻击 + 多组共模 / 广播 / 共享素因子 + PEM 解析；古典求解：维吉尼亚自动、单表替换爬山、凯撒 / 仿射 / 栅栏穷举；XOR 破解：单字节 / 重复密钥 / crib-drag）；「加密 / 解密」新增 Beaufort、自动密钥（Autokey）、希尔 3×3。Node 回归 600 项，浏览器自检 167 项，Edge CDP 冒烟通过。
 
 v1.2.1（2026-11-29）— v1.2 补充。增加 GCM 独立 Tag、OpenSSL enc PBKDF2 口令模式、列置换、Playfair、希尔和字母统计；可跳偏移、搜索和切片的 Hex 查看器接入分析分支；频谱和编码爆破迁入 Worker，LSB 复用像素缓冲；Worker 不可用时新工具回退主线程，Hex 续搜不再重复命中唯一匹配，古典密码标注非字母处理方式。Node 回归 553 项，浏览器自检 157 项，Edge CDP 冒烟通过。
 

@@ -50,12 +50,22 @@
       ]
     },
     {
+      group: 'Crypto 求解',
+      items: [
+        'RSA 工具箱：自动尝试已知 p/q、dp/dq 泄露、小 e 开方、Wiener、小素数试除 / 完全平方 / Fermat / Pollard rho / Pollard p−1、素数 n',
+        'RSA 支持 PEM（SPKI / PKCS#1 / PKCS#8）与十进制 / 0x 输入；多组攻击覆盖共享素因子、共模、广播',
+        '古典求解：维吉尼亚自动求钥长、单表替换爬山（固定种子可复现）、凯撒 / 仿射 / 栅栏穷举；四字母组表保留词边界',
+        'XOR 破解：单字节自动、重复密钥自动（Hamming 排钥长）、crib-drag 已知明文',
+        '古典密码新增 Beaufort、自动密钥（Autokey）、希尔 3×3'
+      ]
+    },
+    {
       group: '通用',
       items: [
         '魔数识别 + 扩展名对账（真身与扩展名不符时点名）',
         'strings / UTF-16 扫描、编码自动链（hex/base64/base32/base85/base91/uu/URL/HTML）；解出来是文件就切产物',
         '编码工具页（纯本机、不需要 companion）：Base16/32/36/45/58/58Check/62/64/64URL/85/85(IPv6)/Z85/91/92/100、URL、HTML、QP、Unicode、UU、ROT13/47、Atbash、摩斯、培根、A1Z26、二/八/十进制字节，全部可编可解',
-        '密码工具：凯撒、维吉尼亚、仿射、栅栏、列置换、Playfair、希尔（2×2）、字母频率与重合指数、字节 XOR、AES-GCM/CBC/CTR、OpenSSL enc PBKDF2',
+        '密码工具：凯撒、维吉尼亚、仿射、栅栏、列置换、Playfair、希尔（2×2 / 3×3）、Beaufort、自动密钥（Autokey）、字母频率与重合指数、字节 XOR、AES-GCM/CBC/CTR、OpenSSL enc PBKDF2',
         '自定义 Base 表：任意字母表编码/解码（换表 Base64、Base32 直接填表），长度 2/4/8/16/32/64 走位流，其余走大整数',
         '编码爆破：常见解码器 + ROT1-25 + Atbash + 三层自动链全跑，按可读性与 flag 命中排序，点一条直接载入',
         '不可见字符隐写：零宽字符、Unicode Tag（U+E0000 区）、变体选择符（VS1–VS240）三种都还原成文本/产物',
@@ -69,6 +79,18 @@
   ];
 
   const CHANGELOG = [
+    {
+      version: '1.3.0', date: '2026-12-23', title: 'Crypto 工具箱：RSA + 古典 + XOR',
+      added: [
+        '新增「Crypto 求解」模式：RSA 工具箱、古典求解、XOR 破解三个子页',
+        'RSA 工具箱：自动尝试已知 p/q、dp/dq 泄露、小 e 开方、Wiener、小素数试除 / 完全平方 / Fermat / Pollard rho / Pollard p−1、素数 n；支持 PEM（SPKI / PKCS#1 / PKCS#8）与 0x 输入',
+        'RSA 多组攻击：共享素因子、共模攻击、广播攻击（CRT + 开方）',
+        '古典求解：维吉尼亚自动求钥长、单表替换爬山（固定种子可复现）、凯撒 / 仿射 / 栅栏穷举',
+        'XOR 破解：单字节自动、重复密钥自动（Hamming 排钥长）、crib-drag 已知明文（UTF-8 / Hex / Base64 / 文件）',
+        '「加密 / 解密」新增 Beaufort、自动密钥（Autokey）与希尔 3×3；希尔密钥可填 4 个或 9 个数'
+      ],
+      fixed: []
+    },
     {
       version: '1.2.1', date: '2026-11-29', title: 'v1.2 补充：密码互操作与 Hex 查看',
       added: [

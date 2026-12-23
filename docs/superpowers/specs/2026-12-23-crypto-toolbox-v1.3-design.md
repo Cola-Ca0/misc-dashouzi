@@ -105,20 +105,22 @@ PRNG（LCG / MT19937）、哈希长度扩展、Coppersmith / LLL、加密 PEM、
 `classicSolve(method, params)`，`params = { text, maxLen?, restarts?, iterations? }`。
 返回 `{ candidates: [{ key, text, score, ... }] }`。
 
-- `vigenere`：按列 IC 排钥长候选（1–20，取前 3）→ 每列卡方配英文字母频率 → 拼密钥 →
-  四字母组评分 → 前 5。
-- `substitution`：频率初始化 + 模拟退火换位；固定种子 xorshift32；默认 12 次重启 ×
-  1500 步；返回前 3。提示原文 ≥ 200 字母。
+- `vigenere`：对 1–20 每个钥长都解（每列卡方配英文字母频率选位移）→ 四字母组评分排序 →
+  去重后前 5。（实现时改为全长度求解，比只取 IC 前 3 更稳；IC 不再参与。）
+- `substitution`：频率初始化 + 模拟退火换位 + 全对贪心收尾；固定种子 xorshift32；默认 100 次重启，
+  迭代次数按 2.2e8 符号运算预算自适应（上限 10000）；返回前 3。提示原文 ≥ 200 字母。
 - `caesar` / `affine` / `rail-fence`：穷举 + 英文评分 → 前 5。
 
 文本约定：只处理英文字母，非字母原样留在原位，对齐跳过非字母；保留大小写。
 `rail-fence` 与现有实现一致（对所有字符做栅栏）。
 
 适应度 `englishScore(text)`：四字母组 log10 概率均值（`MDZ.QUADGRAMS`：`Map<string, number>`），
-未知四字母组用下限分；字母频率常量用于维吉尼亚的卡方。
+未知四字母组用下限分；字母频率常量用于维吉尼亚的卡方。四字母组按 **27 个符号**（A–Z + 空格，
+非字母串折成单个空格）统计——保留词边界，避免「TION/MENT 伪英文」比真实英文得分还高。
 
-四字母组表：`tools/gen-quadgrams.py` 从本机 Python 文档语料（`pydoc_data/topics.py`）统计
-前 2000 个四字母组，写入 `src/17-quadgrams.js`（提交入库，离线可用）。
+四字母组表：`tools/gen-quadgrams.py` 从本机英文语料（`pydoc_data/topics.py` + `~/.claude/skills`、
+`~/.claude/plugins` 的英文 markdown）统计前 20000 个四字母组（约 120 KB 紧凑编码），写入
+`src/17-quadgrams.js`（提交入库，离线可用）。
 
 ## 4. XOR 破解（`19-xor.js`）
 
