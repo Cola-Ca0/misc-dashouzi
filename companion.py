@@ -41,7 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlparse
 
-VERSION = "0.7.0"
+VERSION = "0.8.0"
 MAX_BODY = 64 * 1024 * 1024
 MAX_RAW = 48 * 1024 * 1024
 MAX_OUTPUT = 4 * 1024 * 1024
@@ -1052,6 +1052,84 @@ _PORT_TOKEN = re.compile(r"[0-9]+")
 _DIGITS = re.compile(r"[0-9]+")
 
 
+# ---------- 本机 ARCHPR 字典（运行时读取，不复制进仓库） ----------
+ARCHPR_WORDLISTS = (
+    ("pinyin_all", "dict/pinyin_all.txt", "拼音全量（pinyin_all）"),
+    ("keyboard_all", "dict/keyboard_all.txt", "键盘模式（keyboard_all）"),
+    ("digit_letter_top1000", "dict/digit_and_letter_top1000.txt", "数字字母常用 1000"),
+    ("strong_passwords", "dict/StrongPassword.txt", "强口令模式（StrongPassword）"),
+    ("english_dic", "english.dic", "英文词典（english.dic）"),
+    ("dict_txt", "dict.txt", "常用弱口令库（dict.txt，140MB，按行截取）"),
+)
+WORDLIST_DEFAULT_LIMIT = 500000
+WORDLIST_MAX_LIMIT = 1000000
+WORDLIST_MAX_LINE = 2000
+
+
+def archpr_dir() -> Path | None:
+    """找本机 ARCHPR 目录：环境变量 MDZ_ARCHPR_DIR 优先，其次 companion.py 的同级目录。"""
+    here = Path(__file__).resolve().parent
+    cands: list[Path] = []
+    env = os.environ.get("MDZ_ARCHPR_DIR")
+    if env:
+        cands.append(Path(env))
+    cands += [here.parent / "ARCHPR", here / "ARCHPR", here.parent.parent / "ARCHPR"]
+    for d in cands:
+        try:
+            if d.is_dir():
+                return d
+        except OSError:
+            continue
+    return None
+
+
+def wordlist_catalog() -> dict:
+    d = archpr_dir()
+    files: list[dict] = []
+    if d is not None:
+        for wid, rel, label in ARCHPR_WORDLISTS:
+            p = d / rel
+            try:
+                if p.is_file():
+                    files.append({"id": wid, "name": p.name, "label": label, "bytes": p.stat().st_size})
+            except OSError:
+                continue
+    return {"available": bool(files), "dir": str(d) if d else "", "files": files}
+
+
+def read_wordlist_head(wid: str, limit: int) -> dict:
+    """只读字典前 limit 个非空行：dict.txt 有 140MB，绝不整个读进内存。"""
+    d = archpr_dir()
+    if d is None:
+        raise CompanionError("没找到本机 ARCHPR 字典目录（可设 MDZ_ARCHPR_DIR）", 404)
+    rel = next((r for i, r, _ in ARCHPR_WORDLISTS if i == wid), None)
+    if rel is None:
+        raise CompanionError("没有这个字典", 404)
+    p = d / rel
+    try:
+        is_file = p.is_file()
+    except OSError:
+        is_file = False
+    if not is_file:
+        raise CompanionError("字典文件不存在", 404)
+    limit = max(1, min(WORDLIST_MAX_LIMIT, int(limit)))
+    lines: list[str] = []
+    truncated = False
+    try:
+        with p.open("r", encoding="utf-8", errors="replace", newline="") as fh:
+            for raw in fh:
+                line = raw.rstrip("\r\n")
+                if not line or len(line) > WORDLIST_MAX_LINE:
+                    continue
+                if len(lines) >= limit:
+                    truncated = True
+                    break
+                lines.append(line)
+    except OSError as e:
+        raise CompanionError(f"读取字典失败：{e}")
+    return {"name": p.name, "limit": limit, "lines": lines, "truncated": truncated}
+
+
 def parse_port_spec(spec: str) -> list[int]:
     out: set[int] = set()
     text = re.sub(r"\s*-\s*", "-", str(spec or ""))
@@ -1609,6 +1687,30 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self._scan_status(query)
             return
+        if path == "/api/wordlists":
+            if not self._auth():
+                return
+            out = {"ok": True}
+            out.update(wordlist_catalog())
+            self._json(200, out)
+            return
+        if path == "/api/wordlist":
+            if not self._auth():
+                return
+            try:
+                qs = parse_qs(query)
+                wid = (qs.get("name") or [""])[0]
+                lim_raw = (qs.get("limit") or [""])[0]
+                try:
+                    limit = int(lim_raw) if lim_raw else WORDLIST_DEFAULT_LIMIT
+                except ValueError:
+                    raise CompanionError("limit 必须是整数")
+                out = {"ok": True}
+                out.update(read_wordlist_head(wid, limit))
+                self._json(200, out)
+            except CompanionError as e:
+                self._json(e.code, {"ok": False, "error": e.message})
+            return
         if path != "/api/status":
             self._json(404, {"ok": False, "error": "not found"})
             return
@@ -1624,6 +1726,7 @@ class Handler(BaseHTTPRequestHandler):
                 "common_ports": COMMON_PORTS,
                 "wordlists": {"common": len(common_wordlist()), "full": full_wordlist_info()},
             },
+            "archive_wordlists": wordlist_catalog(),
         })
 
     def _run_tool_payload(self, payload: dict) -> dict:

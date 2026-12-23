@@ -5,7 +5,7 @@
   'use strict';
   const MDZ = root.MDZ = root.MDZ || {};
 
-  const VERSION = '1.4.0';
+  const VERSION = '1.5.0';
 
   // ---------- 字节 ----------
   function toU8(x) {
@@ -679,6 +679,7 @@
       recipe: o.recipe || '',
       payload: o.payload || null,   // {name, bytes?, image?, kind}
       repair: o.repair || null,     // {name, bytes}：一键修复再分析
+      crack: o.crack || null,       // {index}：ZIP 加密条目，UI 给「去爆破」入口
       file: o.file || null,
       depth: o.depth === undefined ? null : o.depth,
       children: o.children || []

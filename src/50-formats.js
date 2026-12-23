@@ -1094,15 +1094,49 @@
       }));
     }
 
-    for (const e of z.entries) {
+    // 伪加密：标志位声称加密，但数据其实没加密（本地头/CD 标志不一致，或按明文能解压且 CRC 通过）
+    const pseudo = MDZ.zipPseudoInfo ? MDZ.zipPseudoInfo(b, z) : { entries: [], fixable: [] };
+    if (pseudo.fixable && pseudo.fixable.length) {
+      const fixed = MDZ.repairPseudoZIP(b);
+      const first = z.entries[pseudo.fixable[0].index];
+      const base = String(name || 'archive').replace(/\.zip$/i, '');
+      findings.push(finding('L2', 'zip_pseudo', 'ZIP 伪加密（' + pseudo.fixable.length + ' 个条目）：清除加密标志即可解压', {
+        confidence: 0.95, offset: first ? first.offset : null,
+        declared: '通用标志位声称加密', actual: '数据实际未加密（明文解压与 CRC 校验通过）',
+        detail: pseudo.fixable.map(p => p.name + (p.flagMismatch ? '（本地头 / 中央目录标志位不一致）' : '')).join('\n'),
+        recipe: '清除本地头与中央目录的通用标志位 bit0（点「修复并分析」直接解）',
+        repair: fixed.ok ? { name: base + '-pseudo.zip', bytes: fixed.bytes } : undefined
+      }));
+      if (fixed.ok) artifacts.push(artifact('zip-pseudo-fixed.zip', fixed.bytes, 'ZIP 伪加密修复副本（已清除加密标志）'));
+    }
+    const pseudoFixSet = new Set((pseudo.fixable || []).map(p => p.index));
+    const pseudoOdd = (pseudo.entries || []).filter(p => !p.plainOk);
+    if (pseudoOdd.length) {
+      findings.push(finding('L2', 'zip_flag_mismatch', 'ZIP 本地头与中央目录加密标志不一致（' + pseudoOdd.length + ' 个条目）', {
+        confidence: 0.75,
+        detail: pseudoOdd.map(p => p.name).join('\n') + '\n可能仍是真加密；可到「压缩包破解」页试口令。',
+        recipe: '对照本地头与中央目录 flags；伪加密清掉 bit0 即可'
+      }));
+    }
+
+    z.entries.forEach((e, idx) => {
+      const isPseudo = pseudoFixSet.has(idx);
+      const encText = isPseudo ? '伪加密（数据实际未加密）' : 'ZipCrypto 加密';
       findings.push(finding('L2', 'zip_entry', 'ZIP 条目：' + (e.name || '(无名)'), {
         confidence: e.encrypted ? 0.9 : 0.6, offset: e.offset,
         declared: e.usize + ' 字节 → ' + e.csize + ' 字节（method ' + e.method + (e.hasDescriptor ? '，数据描述符' : '') + '）',
-        actual: e.encrypted ? 'ZipCrypto 加密' : '未加密',
-        detail: e.encrypted ? '需要口令。可尝试 bkcrack（已知明文）或 john/hashcat（爆破）。' : '',
-        recipe: e.encrypted ? 'bkcrack -C file.zip -c <已知条目>' : '直接解压'
+        actual: e.encrypted ? encText : '未加密',
+        detail: e.encrypted
+          ? (isPseudo
+            ? '数据用明文就能解压（CRC 通过），是标志位被改过的伪加密；点上面的「修复并分析」即可。'
+            : '需要口令。可到「压缩包破解」页做 ZipCrypto 字典 / 暴力 / 掩码爆破，或用 bkcrack（已知明文）/ hashcat。')
+          : '',
+        recipe: e.encrypted
+          ? (isPseudo ? '清除标志位 bit0 后直接解压' : '在「压缩包破解」页爆破口令，或 bkcrack -C file.zip -c <已知条目>')
+          : '直接解压',
+        crack: e.encrypted && !isPseudo ? { index: idx } : undefined
       }));
-      if (e.encrypted) continue;
+      if (e.encrypted) return;
       const r = unzipEntry(b, e);
       if (r.data && r.data.length) {
         artifacts.push(artifact('zip-' + (e.name || 'entry'), r.data,
@@ -1125,7 +1159,7 @@
           recipe: 'unzip -t <file.zip> 核对完整性'
         }));
       }
-    }
+    });
     return { findings, artifacts, image: null, parsed: z };
   }
 

@@ -653,5 +653,80 @@ class CompanionScanHTTP(unittest.TestCase):
         self.assertEqual(code, 404)
 
 
+class ArchiveWordlistHTTP(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        root = Path(cls.tmp.name)
+        (root / "dict").mkdir()
+        (root / "dict" / "pinyin_all.txt").write_text("woaini\r\nxiaohe\r\nhuyiming\r\n", encoding="utf-8")
+        (root / "dict" / "keyboard_all.txt").write_text("123456\nqwerty\n", encoding="utf-8")
+        (root / "dict" / "digit_and_letter_top1000.txt").write_text("a1\n", encoding="utf-8")
+        (root / "dict" / "StrongPassword.txt").write_text("!QAZ2wsx\n", encoding="utf-8")
+        (root / "english.dic").write_text("hello\r\nworld\r\n", encoding="utf-8")
+        (root / "dict.txt").write_text("123456\npassword\n" * 3, encoding="utf-8")
+        cls.old_env = os.environ.get("MDZ_ARCHPR_DIR")
+        os.environ["MDZ_ARCHPR_DIR"] = str(root)
+        cls.srv = companion.make_server("127.0.0.1", 0, TOKEN, fake=True)
+        cls.port = cls.srv.server_address[1]
+        cls.thread = threading.Thread(target=cls.srv.serve_forever, daemon=True)
+        cls.thread.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.srv.shutdown()
+        cls.srv.server_close()
+        if cls.old_env is None:
+            os.environ.pop("MDZ_ARCHPR_DIR", None)
+        else:
+            os.environ["MDZ_ARCHPR_DIR"] = cls.old_env
+        cls.tmp.cleanup()
+
+    def call(self, path, token=TOKEN):
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}{path}",
+            headers={"X-MDZ-Token": token, "Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=20) as f:
+                return f.status, json.loads(f.read())
+        except urllib.error.HTTPError as e:
+            try:
+                return e.code, json.loads(e.read())
+            finally:
+                e.close()
+
+    def test_catalog_and_auth(self):
+        code, body = self.call("/api/wordlists")
+        self.assertEqual(code, 200)
+        self.assertTrue(body["available"])
+        self.assertEqual({f["id"] for f in body["files"]}, {w[0] for w in companion.ARCHPR_WORDLISTS})
+        self.assertTrue(all(f["bytes"] > 0 for f in body["files"]))
+        self.assertEqual(self.call("/api/wordlists", token="bad")[0], 401)
+        code, body = self.call("/api/status")
+        self.assertEqual(code, 200)
+        self.assertTrue(body["archive_wordlists"]["available"])
+        self.assertEqual({f["id"] for f in body["archive_wordlists"]["files"]},
+                         {w[0] for w in companion.ARCHPR_WORDLISTS})
+
+    def test_read_limits_and_validation(self):
+        code, body = self.call("/api/wordlist?name=pinyin_all&limit=2")
+        self.assertEqual(code, 200)
+        self.assertEqual(body["lines"], ["woaini", "xiaohe"])
+        self.assertTrue(body["truncated"])
+        code, body = self.call("/api/wordlist?name=keyboard_all")
+        self.assertEqual(body["lines"], ["123456", "qwerty"])
+        self.assertFalse(body["truncated"])
+        code, body = self.call("/api/wordlist?name=pinyin_all&limit=0")
+        self.assertEqual(len(body["lines"]), 1)
+        code, body = self.call("/api/wordlist?name=pinyin_all&limit=abc")
+        self.assertEqual(code, 400)
+        self.assertEqual(self.call("/api/wordlist?name=../../etc/passwd")[0], 404)
+        self.assertEqual(self.call("/api/wordlist?name=nope")[0], 404)
+        code, body = self.call("/api/wordlist?name=dict_txt&limit=1000001")
+        self.assertEqual(body["limit"], companion.WORDLIST_MAX_LIMIT)
+        self.assertEqual(len(body["lines"]), 6)
+        self.assertEqual(self.call("/api/wordlist?name=pinyin_all", token="bad")[0], 401)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

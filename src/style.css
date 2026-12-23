@@ -519,3 +519,21 @@ body.no-bg .side-hero { height: 60px; border-bottom-color: transparent; }
 .webrow .path { flex: 1; min-width: 0; word-break: break-all; }
 .webrow .meta { color: var(--muted); flex: none; max-width: 46%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .webrow .loc { color: var(--accent2); flex: none; max-width: 34%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* ---- 压缩包破解 ---- */
+.crackpane { min-height: 0; display: flex; flex-direction: column; gap: 10px; padding: 14px 18px 18px; overflow: auto; }
+.mainrow > .crackpane { flex: 1; min-width: 0; }
+.crackpane .codecbar label { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; color: var(--muted); }
+.crackpane .codecbar input[type=number] { width: 72px; }
+.crackpane .codecbar input[type=text] { min-width: 120px; }
+.crackpane textarea { width: 100%; min-height: 110px; resize: vertical; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); color: var(--text); padding: 6px 8px; font-family: var(--mono); font-size: 12px; }
+.crackpane .crack-mode:not([hidden]) { flex: 1; min-height: 0; overflow: auto; }
+.crackpane #crack-pseudo-bar[hidden] { display: none; }
+.crackpane progress { width: 180px; height: 12px; }
+#crack-mask-input { min-width: 220px !important; font-family: var(--mono); }
+.viewtabs { max-width: 100%; min-width: 0; overflow-x: auto; scrollbar-width: none; }
+.viewtabs::-webkit-scrollbar { display: none; }
+.vtab { white-space: nowrap; flex: 0 0 auto; }
+#crack-decrypted:empty { display: none; }
+#crack-decrypted { display: flex; flex-direction: column; gap: 6px; margin-top: 4px; }
+#crack-decrypted .webrow .meta { max-width: none; overflow: visible; white-space: nowrap; }

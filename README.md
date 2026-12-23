@@ -1,4 +1,4 @@
-# misc-dashouzi · misc大手子 v1.4.0
+# misc-dashouzi · misc大手子 v1.5.0
 
 **English** · [中文](README.zh-CN.md)
 
@@ -66,6 +66,16 @@ One rule runs through all six: **declared quantity ≠ actual quantity**.
 - **Port scan**: host, presets (80 common ports / 1–1024 / 1–65535 / custom ranges), threads, timeout; TCP connect, open ports with service name and banner
 - Companion endpoints `/api/scan/start|status|stop`; `/api/status` now reports `scan` info (common ports, dictionary availability)
 
+**Archive password recovery** — the "压缩包破解" (archive cracker) tab: pure in-browser **ZipCrypto** (traditional PKWARE ZIP encryption) recovery with three attack types:
+- **Dictionary** — paste / upload `.txt/.dic` (≤64 MB, up to 1,000,000 lines), a built-in weak-password list (~190 entries), "collect clues from the analysis" (EXIF XP tags, ZIP comments, filenames, EXIF values, short strings, quoted words in titles), or a local ARCHPR dictionary read at runtime through the companion (`pinyin_all`, `keyboard_all`, `digit_and_letter_top1000`, `StrongPassword`, `english.dic`, `dict.txt` — first N lines only, default 600,000, never the whole 140 MB file)
+- **Brute force** — digits / lowercase / uppercase / symbols / space / custom charset, min–max length (1–32)
+- **Mask** — `?d` digit, `?l` lowercase, `?u` uppercase, `?s` symbols (no space), `?a` all printable ASCII (with space), `?1–?4` custom charsets, `??` literal `?`; anything else is literal (non-ASCII encoded as UTF-8)
+- Multi-worker pool (default CPU count, up to 16, auto single-thread for entries >16 MB), live progress / rate / ETA, stop at any time; falls back to time-sliced main-thread work when Workers are unavailable. A check-byte hit is always confirmed by full decryption + decompression + CRC, so the 1/256 false-positive rate never surfaces a wrong password
+- On a hit: "decrypt and extract with this password" → entries can be downloaded, analyzed directly, or downloaded and analyzed; encrypted-ZIP findings in the analyzer get a one-click "去爆破" button
+- **Pseudo-encryption** detection and one-click repair (local header / central directory flag mismatch, or data that decrypts as plaintext): clears bit 0 and re-analyzes
+- Scope: ZIP traditional encryption only (methods 0 / 8 / 14, including bit-3 data-descriptor entries). WinZip AES (method 99), strong encryption, encrypted central directories, RAR and 7z are recognized and pointed to external tools (hashcat `-m 13600`, external ARCHPR, bkcrack) instead of being half-cracked
+- Companion 0.8.0: `/api/wordlists` and `/api/wordlist?name=&limit=` list/read the local ARCHPR dictionaries (whitelist + line-by-line streaming; `MDZ_ARCHPR_DIR` overrides the directory)
+
 **Everything else** — font tables (sfnt), SQLite B-tree row scanning (UTF-8/UTF-16, overflow pages, `sqlite-rows.txt`), Git loose objects and packfiles (OFS_DELTA + REF_DELTA via SHA-1 index, including bases stored later), ELF/PE/Mach-O sections and overlays, Windows shortcuts (LNK), zero-width / Unicode-Tag / variation-selector steganography, recursive analysis with SHA-256 dedup, batch of 50 files, Markdown report export (full / brief / WP template).
 
 ## UI highlights
@@ -87,7 +97,8 @@ The optional `companion.py` bridge is **not required**. What used to need extern
 | zbarimg | QR decode — built in |
 | xz / lzma | LZMA-alone decompression — built in |
 | steghide | Still external (its algorithm can't be replaced by LSB brute force) |
-| bkcrack | Still external (ZIP entry listing is built in) |
+| bkcrack | Still external (ZIP entry listing is built in; known-plaintext template is in the manual commands) |
+| ARCHPR (dictionary / brute force / mask) | **Built in** on the "压缩包破解" tab for traditional ZipCrypto; WinZip AES / RAR / 7z still need external ARCHPR or hashcat |
 
 ## Usage notes
 
@@ -95,7 +106,8 @@ The optional `companion.py` bridge is **not required**. What used to need extern
 - **Read-only**: input files are never modified; repairs produce a new copy.
 - **No upload**: everything happens in the browser.
 - **Limits**: 32 MB upload, 50 files per batch, recursion depth 3 (64 files), pixel cap 6M (configurable to 20M), 4M audio samples scanned, 100k packets / 8 MB per stream in PCAP. Every limit that truncates something says so in the findings — no silent cuts.
-- **Not supported**: JPEG DCT steganography (steghide/outguess/F5), password cracking, WebP pixel decoding (TIFF baseline is supported), GIF frame compositing (per-frame decode is supported), skewed/perspective barcodes.
+- **Not supported**: JPEG DCT steganography (steghide/outguess/F5), archive password cracking beyond traditional ZipCrypto (WinZip AES / RAR / 7z), WebP pixel decoding (TIFF baseline is supported), GIF frame compositing (per-frame decode is supported), skewed/perspective barcodes.
+- **Archive cracker limits**: ZipCrypto only (methods 0 / 8 / 14); non-ASCII passwords are tried as UTF-8 (old local codepages such as GBK are not); ETA is based on the measured rate; local ARCHPR dictionaries are streamed line-by-line by the companion.
 - **Web scanning needs the companion and the network**: only the Web scan tab sends traffic, and only through the companion (loopback + token). Use it on targets you are authorized to test.
 - **Crypto limits**: RSA does no Coppersmith/LLL, encrypted PEM, DSA/ECC; PRNG recovery (LCG/MT19937) and hash length extension are not implemented. Factoring attacks are iteration-capped (rho ≤ 200000, p−1 B = 10000, Fermat ≤ 100000) and report the failure explicitly when exceeded.
 
@@ -111,12 +123,14 @@ python companion.py --fake-tools        # stub tools, for UI testing
 
 Security boundaries: loopback only, `X-MDZ-Token` on every request, CORS limited to `file://` and localhost pages, predefined actions only, arguments passed as lists (never through a shell), temp directory wiped afterwards.
 
+The "压缩包破解" tab shares the same companion connection for local ARCHPR dictionaries: `/api/wordlists` lists whitelisted files under `../ARCHPR` (relative to `companion.py`, or set `MDZ_ARCHPR_DIR`), and `/api/wordlist?name=<id>&limit=<n>` streams at most `limit` non-empty lines (default 600,000, max 1,000,000). Dictionaries are read at runtime and never copied into this repository.
+
 ## Development
 
 ```bash
 python build.py            # inline src/ into the single HTML, regenerate fixtures
 python build.py --no-bg    # release build without the wallpaper image
-node tests/run.js          # 618 checks
+node tests/run.js          # 661 checks
 node tests/cdp-smoke.js    # Edge CDP smoke (needs Edge)
 ```
 
@@ -140,6 +154,7 @@ src/50-formats.js   GIF / ICO / SVG / ZIP / TIFF / WebP / TGA / PSD / PCX
 src/52-carrier.js   font / SQLite rows / Git / Java class / ELF / PE / LNK / OLE audits
 src/53-pdf.js       PDF structure audit
 src/55-archives.js  TAR / RAR / 7Z / bzip2 / ISO9660 / MP4
+src/56-zipcrack.js  ZipCrypto cracker: candidate spaces (dict / brute / mask), check + confirm, pseudo-encryption repair
 src/60-scan.js      bit-plane / LSB scanning and scoring
 src/62-audio.js     WAV / MP3 / FLAC, audio LSB, Morse, DTMF, FFT
 src/64-pcap.js      pcap/pcapng, TCP reassembly, DNS/HTTP/USB/ICMP
@@ -151,7 +166,8 @@ src/80-ui.js        UI, viewer, node editor, self-test
 
 | Version | Date | Highlights |
 |---|---|---|
-| **1.4.0** | 2026-12-23 | Web scan tab: dirsearch-style directory scan (common / local dirsearch dict / custom wordlist, soft-404 filter) and TCP port scan (service + banner), run by the companion with progress and stop |
+| **1.5.0** | 2026-12-23 | Archive cracker tab: in-browser ZipCrypto dictionary / brute-force / mask recovery (multi-worker, progress + ETA + stop, main-thread fallback); four dictionary sources incl. local ARCHPR dictionaries via companion 0.8.0; decrypt-and-extract and re-analyze; pseudo-encryption repair; "去爆破" entry in encrypted-ZIP findings |
+| 1.4.0 | 2026-12-23 | Web scan tab: dirsearch-style directory scan (common / local dirsearch dict / custom wordlist, soft-404 filter) and TCP port scan (service + banner), run by the companion with progress and stop |
 | 1.3.0 | 2026-12-23 | Crypto toolbox: RSA attacks + PEM + multi-row (common modulus / broadcast / shared factor), classical solvers, XOR cracking; Beaufort / Autokey / Hill 3×3 |
 | 1.2.1 | 2026-11-29 | Manual bit-plane LSB combos, product branching, cipher tool (classical / XOR / AES-GCM/CBC/CTR, OpenSSL enc PBKDF2), hex viewer |
 | **1.1.0** | 2026-11-19 | Codec toolbox (custom Base alphabets, brute force), PSD/SQLite/Git/FLAC/ISO9660/MP4/Java/PCX/TIFF, XZ/LZMA2 (multi-block, Delta, x86 BCJ, CRC32/64/SHA-256), Mach-O incl. fat_arch_64 |

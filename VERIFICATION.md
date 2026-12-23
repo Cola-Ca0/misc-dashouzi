@@ -455,3 +455,27 @@ node tests/cdp-smoke.js
 | PDF 增量更新 | 同一对象号只处理最后一次出现（PDF 语义是后者覆盖前者） | 单元：两个 `1 0 obj`，取到的是后一份 `flag{pdf_last_obj}` |
 
 回归：`node tests/run.js` **296/296**；浏览器自检 **96/96**；`node tests/cdp-smoke.js` PASS（新增 Worker 断言）。
+
+## v1.5.0 ZIP 压缩包破解（ARCHPR 核心：字典 / 暴力 / 掩码）（2026-12-23）
+
+| 项目 | 实现 | 验证 |
+|---|---|---|
+| ZipCrypto 校验/确认 | 12 字节加密头 → 校验字节（flag bit3 时取 DOS 时间高字节，否则 CRC 高字节）→ 命中后全量解密 + method 0/8/14 解压 + CRC 确认 | Node：stored `1234`、deflate `ctf2026`、bit3 描述符 `9` 全命中；错口令不命中；AES(method 99) / strong 标志拒绝爆破 |
+| 候选空间 | `dict` / `mask`（`?d ?l ?u ?s ?a ?1–?4 ??`）/ `brute`（字符集 + 长度范围）；可选总数为 Number，超 2^53 拒绝；暴力/掩码用前缀密钥状态复用（每层缓存 3 个 key） | Node：mask 计数、?a=95、?s 无字母数字空格、中文 UTF-8 计 3 字节、区间切分等价（997 片分片仍命中，共 1235 次检查） |
+| 多 Worker 池 | 独立 Worker（coreSource + crack boot，Blob URL）；线程数默认 min(CPU, 8)，1–16；条目 >16MB 自动单线程；进度 120ms 汇总速率/ETA；停止 terminate；页面关闭清理 | CDP：`MDZ_DIAG.crack === 'on'`，`?d?d?d?d` 命中 1234；`?l×6` 启动后停止 → 已停止、按钮复位 |
+| 主线程回退 | Worker 不可用时同一 `zipCrackRange` 用 setTimeout 时间片分批 | CDP：`window.Worker = undefined` 后 `?d` 命中 9，`MDZ_DIAG.crack === 'off'` |
+| 字典 4 来源 | 粘贴/上传 .txt/.dic（≤64MB，上限 1,000,000 行）、内置弱口令（190 条）、分析线索（EXIF XP / ZIP 注释 / 文件名 / 键值 / 短串 / 标题引号）、本机 ARCHPR 字典 | CDP：字典模式命中 1234；内置弱口令填入；companion 桩下拉 + `companionWordlist` 载入 pinyin_all（2 条、截断标记、清除按钮） |
+| 本机 ARCHPR 字典 | companion 0.8.0：`/api/wordlists`、`/api/wordlist?name=&limit=`、`/api/status.archive_wordlists`；白名单 6 文件；逐行流式读（不整读 140MB dict.txt）；默认 600000 行、上限 1,000,000；`MDZ_ARCHPR_DIR` 覆盖 | Python：catalog 6 个文件（pinyin_all 5.4MB … dict.txt 140MB）；pinyin 前 5 行 / dict_txt 前 10 行正确；HTTP 往返 200；非法 name 404、错 token 401、limit 截断/夹取 |
+| 解密与继续分析 | 命中后「用此口令解密并提取」→ 条目 下载 / 直接分析 / 下载并分析；分析台加密条目发现「去爆破」按钮 | CDP：解密出 flag.txt → 直接分析 → 分析台出现 `flag{zipcrypto_stored}` |
+| 伪加密 | 本地头/CD bit0 不一致或明文解压 + CRC 通过 → 修复副本（清 bit0）+ 修复并分析；不修改输入 | fixture `zip_pseudo.zip`：analyze 出 `flag{zip_pseudo}` + repair；CDP 破解页提示伪加密 → 一键清除 → 分析台出 flag |
+| 真链路 E2E | 真 companion + 真 ARCHPR pinyin_all.txt + 真 Edge（`.scratch/zip-e2e.js`） | PASS：载入 500,000 行（截断）→ 4 个候选命中 woaini → 解密 → 分析出 `flag{pinyin_dict_crack}` |
+| 实测速度（Node 单线程） | `zipCryptCheck` 热循环 | 掩码 `?d×6`（100 万空间，命中 582913）：582,914 候选 0.052 s ≈ 11.2M/s；字典 500k 候选 0.293 s ≈ 1.7M/s；pinyin_all 509,139 行解析 0.14 s |
+| 性能注意 | 校验字节假阳性 1/256，确认逻辑在命中后解压整条目 + CRC 复核；Worker 池并发时「已尝试」为各 Worker 之和（可超过命中下标） | Node 单线程精确 1235；CDP 多 Worker 显示 2,485（并行各 Worker 已跑的候选之和） |
+
+回归：`node tests/run.js` **661/661**（140 fixture）；`python -m unittest tests.test_companion` **36/36**；浏览器自检 **173/0**；`node tests/cdp-smoke.js` PASS；`python build.py --no-bg --out .scratch/release/misc-dashouzi.html`（1,706,795 B）再过 CDP PASS。
+
+踩坑记录：
+- Node 的 `Buffer.slice()` 返回共享视图，修复/取头时直接改到了输入 → 一律 `new Uint8Array(b)` 复制。
+- `finding()` 助手只拷贝白名单字段，`crack` 字段要加进 00-util 才会带到 UI。
+- CDP 中重复 `DOM.getDocument` 会让旧 nodeId 失效 → 复用最初的 `root.nodeId` 做 `DOM.querySelector`。
+- 掩码/暴力热循环里「最后一个头字节解完不必再更新 keys」，每候选省一次 update；前缀状态复用让掩码速度比逐候选重算高一个量级。

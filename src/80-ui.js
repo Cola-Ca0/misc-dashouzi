@@ -61,6 +61,7 @@
   // 分析台与 Web 扫描两处 UI 共用 state.companion：任何一边改了连接参数/状态，
   // 都要刷新另一边的输入框与状态，避免陈旧 DOM 反向覆盖共享 state。
   let webSync = null; // 由 bindWeb 注册：按 state 刷新 Web 侧输入框与连接状态
+  let crackSync = null; // 由 bindCrack 注册：companion 状态变化时刷新「本机 ARCHPR 字典」下拉
   function mirrorCompanionInputs() {
     const aUrl = $('#cp-url'), aTok = $('#cp-token');
     if (aUrl) aUrl.value = state.companion.url || '';
@@ -73,12 +74,14 @@
   function syncCompanionUI() {
     mirrorCompanionToAnalysis();
     if (webSync) webSync();
+    if (crackSync) crackSync();
   }
 
   const MAX_BATCH = 50;
   const MAX_BRANCHES = 16, MAX_BRANCH_DEPTH = 8, MAX_BRANCH_INPUT = 32 * 1024 * 1024;
   const BRANCH_CACHE_BYTES = 96 * 1024 * 1024;
   const branchBySource = new WeakMap();
+  let crackApi = null; // 由 bindCrack 注册：分析台的「去爆破」按钮用
   let loadSeq = 0, analyzeSeq = 0, renderSeq = 0;
 
   function esc(s) {
@@ -1301,6 +1304,8 @@
         ? `<button class="mini" data-dl="${i}">下载载荷</button>` : '';
       const repairBtn = f.repair && f.repair.bytes
         ? `<button class="mini primary" data-repair="${i}">修复并分析</button>` : '';
+      const crackBtn = f.crack && f.type === 'zip_entry'
+        ? `<button class="mini primary" data-crack-entry="${i}">去爆破</button>` : '';
       const prev = f.preview ? `<pre>${esc(f.preview)}</pre>` : '';
       const detail = f.detail ? `<div class="detail">${esc(f.detail)}</div>` : '';
       const recipe = f.recipe ? `<pre>复现：${esc(f.recipe)}</pre>` : '';
@@ -1312,7 +1317,7 @@
         </div>
         <div class="meta">${off}${decl}${act}${file}</div>
         ${detail}${prev}${recipe}
-        ${payloadBtn || repairBtn ? `<div class="actions">${payloadBtn}${repairBtn}</div>` : ''}
+        ${payloadBtn || repairBtn || crackBtn ? `<div class="actions">${payloadBtn}${repairBtn}${crackBtn}</div>` : ''}
       </div>`;
     }).join('');
     return `<div class="section"><h3>发现 · ${r.findings.length}</h3>${items}</div>`;
@@ -2189,6 +2194,14 @@
       analyzeBytes(f.repair.bytes, name);
       setStatus(`已修复并重新分析：${esc(name)}`);
     }));
+    // 加密 ZIP → 跳到「压缩包破解」页并预载当前文件与目标条目
+    $$('[data-crack-entry]').forEach(b => b.addEventListener('click', () => {
+      if (state.busy || gen !== renderSeq) return;
+      const f = r.findings[parseInt(b.dataset.crackEntry, 10)];
+      if (!f || !f.crack || !crackApi || !state.bytes) return;
+      crackApi.open(state.bytes, r.name || (state.file && state.file.name) || 'input.zip', f.crack.index);
+      $('#viewtabs [data-view="crack"]').click();
+    }));
     $$('[data-adl]').forEach(b => b.addEventListener('click', () => {
       if (state.busy || gen !== renderSeq) return;
       const a = r.artifacts[parseInt(b.dataset.adl, 10)];
@@ -2629,6 +2642,17 @@
       check('节点图链式求值', g.images[3] && g.images[3].channels.R[1] === 245);
       const brute = M.crc32Brute(M.crc32(new TextEncoder().encode('abc')), { charset: 'abc', maxLen: 3 });
       check('CRC 短串反查', brute.hits.indexOf('abc') >= 0, JSON.stringify(brute));
+      const zfx = (S.fixtures || []).find(x => x.name === 'zipcrypto_stored.zip');
+      if (zfx) {
+        const zb = M.b64decode(zfx.b64);
+        const zi = M.zipCrackInspect(zb);
+        const zp = M.zipCrackPrepare(zb, zi.targets[0]);
+        const zsp = M.zipCrackCompileSpace({ kind: 'mask', mask: '?d?d?d?d' });
+        const zr = M.zipCrackRange(zp, zsp, 0, zsp.count);
+        check('ZIP 口令破解 ?d?d?d?d → 1234', zr.found === '1234' && zr.checked === 1235, JSON.stringify(zr));
+        const zu = M.unlockZIP(zb, zr.found);
+        check('ZIP 用口令解出条目', zu.ok && zu.okCount === 1 && (M.utf8(zu.entries[0].data) || '').indexOf('flag{zipcrypto_stored}') >= 0);
+      }
       const tiny = { width: 2, height: 1, channels: { R: Uint8Array.from([1, 2]), G: Uint8Array.from([3, 4]), B: Uint8Array.from([5, 6]), A: Uint8Array.from([255, 255]) } };
       const bmp = M.encodeBMP(tiny);
       const ed = M.editBMPDims(bmp, 7, 9);
@@ -3097,7 +3121,7 @@
     });
   }
 
-  let webOnShow = null;
+  let webOnShow = null, crackOnShow = null;
 
   function bindViews() {
     $('#branch-graph').addEventListener('click', e => {
@@ -3115,8 +3139,9 @@
       $('#pane-nodes').style.display = view === 'nodes' ? 'flex' : 'none';
       $('#pane-codec').style.display = view === 'codec' ? 'flex' : 'none';
       $('#pane-web').style.display = view === 'web' ? 'flex' : 'none';
+      $('#pane-crack').style.display = view === 'crack' ? 'flex' : 'none';
       $('#pane-about').style.display = view === 'about' ? 'block' : 'none';
-      $('#pv').style.display = (view === 'about' || view === 'codec' || view === 'web') ? 'none' : '';
+      $('#pv').style.display = (view === 'about' || view === 'codec' || view === 'web' || view === 'crack') ? 'none' : '';
       $('#filters').style.display = (view === 'analysis' && state.items.some(x => x.result)) ? '' : 'none';
       if (view === 'nodes') {
         renderBranches();
@@ -3126,6 +3151,8 @@
         renderAbout();
       } else if (view === 'web') {
         if (webOnShow) webOnShow();
+      } else if (view === 'crack') {
+        if (crackOnShow) crackOnShow();
       } else if (view === 'analysis') {
         if (state.result) pvShowResult(state.result);
         mirrorCompanionToAnalysis();
@@ -3979,6 +4006,602 @@
     });
   }
 
+  // ---------- 压缩包破解（ZIP ZipCrypto：字典 / 暴力 / 掩码） ----------
+  function bindCrack() {
+    const pane = $('#pane-crack');
+    if (!pane) return;
+
+    const SYMBOLS = '!"#$%&\'()*+,-./:;<=>?@[\\]^_`{|}~';
+    const CRACK_BOOT = [
+      'self.onmessage=function(e){var d=e.data||{};if(d.cmd!=="crack")return;',
+      'try{',
+      'var space=MDZ.zipCrackCompileSpace(d.spec);',
+      'if(!space.ok){self.postMessage({id:d.id,type:"error",error:space.error});return;}',
+      'var start=d.start||0;',
+      'var total=Math.min(space.count,start+(d.count==null?space.count-start:d.count));',
+      'var pos=start,checked=0,found=null,last=Date.now();',
+      'while(pos<total){',
+      'var step=Math.min(65536,total-pos);',
+      'var r=MDZ.zipCrackRange(d.prepared,space,pos,step);',
+      'checked+=r.checked;pos+=step;',
+      'if(r.found!==null){found=r.found;break;}',
+      'if(r.checked===0)break;',
+      'var now=Date.now();if(now-last>=120){self.postMessage({id:d.id,type:"progress",checked:checked});last=now;}',
+      '}',
+      'self.postMessage({id:d.id,type:"done",checked:checked,found:found});',
+      '}catch(err){self.postMessage({id:d.id,type:"error",error:String(err&&err.message||err)});}',
+      '};'
+    ].join('');
+
+    const fileNote = $('#crack-file-note'), archiveNote = $('#crack-archive-note'), entrySel = $('#crack-entry');
+    const pseudoBar = $('#crack-pseudo-bar'), pseudoNote = $('#crack-pseudo-note'), pseudoFixBtn = $('#crack-pseudo-fix');
+    const statusEl = $('#crack-status'), progress = $('#crack-progress');
+    const runBtn = $('#crack-run'), stopBtn = $('#crack-stop'), results = $('#crack-results');
+    const threadsInput = $('#crack-threads');
+    const modeBtns = { dict: $('#crack-mode-dict'), brute: $('#crack-mode-brute'), mask: $('#crack-mode-mask') };
+    const modeViews = { dict: $('#crack-dict'), brute: $('#crack-brute'), mask: $('#crack-mask') };
+    const dictText = $('#crack-dict-text'), dictNote = $('#crack-dict-note');
+    const dictFile = $('#crack-dict-file'), dictFileBtn = $('#crack-dict-file-btn');
+    const dictBuiltinBtn = $('#crack-dict-builtin'), dictCluesBtn = $('#crack-dict-clues'), dictClearBtn = $('#crack-dict-clear-cache');
+    const dictLocalSel = $('#crack-dict-local'), dictLimit = $('#crack-dict-limit');
+    const dictLocalLoad = $('#crack-dict-local-load'), dictCpNote = $('#crack-dict-cp');
+    const cs = {
+      digits: $('#crack-cs-digits'), lower: $('#crack-cs-lower'), upper: $('#crack-cs-upper'),
+      symbols: $('#crack-cs-symbols'), space: $('#crack-cs-space')
+    };
+    const bruteCustom = $('#crack-brute-custom'), bruteMin = $('#crack-brute-min'), bruteMax = $('#crack-brute-max'), bruteNote = $('#crack-brute-note');
+    const maskInput = $('#crack-mask-input'), maskNote = $('#crack-mask-note');
+    const maskCustom = [$('#crack-mask-c1'), $('#crack-mask-c2'), $('#crack-mask-c3'), $('#crack-mask-c4')];
+    const useCurrentBtn = $('#crack-use-current'), pickBtn = $('#crack-pick'), zipFile = $('#crack-file');
+
+    let zipBytes = null, zipName = '', zipInspect = null, zipTarget = -1;
+    let activeMode = 'dict';
+    let dictCache = null;           // {label, words, truncated}：文件 / companion 载入的大词表（不塞进 textarea）
+    let job = null, lastPassword = '', decrypted = null, lastSpeed = 0;
+    let crackBlobUrl;               // undefined = 未尝试；null = 不可用
+
+    function setNote(el, text, bad) {
+      if (!el) return;
+      el.textContent = text || '';
+      el.style.color = bad ? 'var(--danger)' : '';
+    }
+    function setStatusEl(text, bad) { setNote(statusEl, text, bad); }
+    function fmtCount(n) { return Math.round(n).toLocaleString('en-US'); }
+    function fmtRate(n) {
+      if (!(n > 0)) return '0/s';
+      if (n >= 1e6) return (n / 1e6).toFixed(2) + 'M/s';
+      if (n >= 1e3) return (n / 1e3).toFixed(1) + 'k/s';
+      return Math.round(n) + '/s';
+    }
+    function fmtDur(s) {
+      if (!isFinite(s) || s < 0) return '—';
+      if (s < 1) return '< 1 秒';
+      if (s < 60) return Math.ceil(s) + ' 秒';
+      if (s < 3600) return Math.floor(s / 60) + ' 分 ' + Math.ceil(s % 60) + ' 秒';
+      if (s < 86400) return (s / 3600).toFixed(1) + ' 小时';
+      return (s / 86400).toFixed(1) + ' 天';
+    }
+
+    if (typeof navigator !== 'undefined' && navigator.hardwareConcurrency) {
+      threadsInput.value = String(Math.max(1, Math.min(8, navigator.hardwareConcurrency)));
+    }
+
+    // ---- 攻击方式切换与预计 ----
+    function showMode(mode) {
+      activeMode = mode;
+      for (const k of Object.keys(modeBtns)) {
+        modeBtns[k].setAttribute('aria-pressed', String(k === mode));
+        modeViews[k].hidden = k !== mode;
+      }
+      updateEstimate();
+    }
+    function bruteSpec() {
+      let charset = '';
+      if (cs.digits.checked) charset += '0123456789';
+      if (cs.lower.checked) charset += 'abcdefghijklmnopqrstuvwxyz';
+      if (cs.upper.checked) charset += 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
+      if (cs.symbols.checked) charset += SYMBOLS;
+      if (cs.space.checked) charset += ' ';
+      charset += bruteCustom.value;
+      return { kind: 'brute', charset, minLen: parseInt(bruteMin.value, 10) || 1, maxLen: parseInt(bruteMax.value, 10) || 1 };
+    }
+    function maskSpec() {
+      const custom = {};
+      maskCustom.forEach((el, i) => { if (el.value) custom[String(i + 1)] = el.value; });
+      return { kind: 'mask', mask: maskInput.value, custom };
+    }
+    function estimateText(count) {
+      let s = '候选总数 ' + fmtCount(count);
+      if (lastSpeed > 0) s += ' · 按上次速度约 ' + fmtDur(count / lastSpeed);
+      if (count >= 1e11) s += '（候选数很大，可能需要很久）';
+      return s;
+    }
+    function updateEstimate() {
+      if (activeMode === 'brute') {
+        const sp = M.zipCrackCompileSpace(bruteSpec());
+        if (!sp.ok) setNote(bruteNote, sp.error || '参数无效', true);
+        else setNote(bruteNote, estimateText(sp.count));
+      } else if (activeMode === 'mask') {
+        if (!maskInput.value) { setNote(maskNote, '输入掩码后这里显示候选总数（例：?d?d?d?d 表示 4 位数字）'); return; }
+        const sp = M.zipCrackCompileSpace(maskSpec());
+        if (!sp.ok) setNote(maskNote, sp.error || '掩码无效', true);
+        else setNote(maskNote, estimateText(sp.count));
+      }
+    }
+    modeBtns.dict.addEventListener('click', () => showMode('dict'));
+    modeBtns.brute.addEventListener('click', () => showMode('brute'));
+    modeBtns.mask.addEventListener('click', () => showMode('mask'));
+    [cs.digits, cs.lower, cs.upper, cs.symbols, cs.space].forEach(el => el.addEventListener('change', updateEstimate));
+    [bruteCustom, bruteMin, bruteMax].forEach(el => el.addEventListener('input', updateEstimate));
+    maskInput.addEventListener('input', updateEstimate);
+    maskCustom.forEach(el => el.addEventListener('input', updateEstimate));
+    showMode('dict');
+
+    // ---- 字典来源 ----
+    function textLineCount() {
+      const t = dictText.value;
+      if (!t.trim()) return 0;
+      let n = 1;
+      for (let i = 0; i < t.length; i++) if (t.charCodeAt(i) === 10) n++;
+      return n;
+    }
+    function dictStateNote() {
+      const parts = [];
+      if (dictCache) parts.push('已载入 ' + dictCache.label + '：' + fmtCount(dictCache.words.length) + ' 条' + (dictCache.truncated ? '（已截断）' : ''));
+      const n = textLineCount();
+      if (n) parts.push('文本框约 ' + fmtCount(n) + ' 行');
+      setNote(dictNote, parts.length ? parts.join(' · ') : '字典为空：粘贴 / 读入文件 / 填入内置弱口令 / 从分析结果收集线索');
+      dictClearBtn.hidden = !dictCache;
+    }
+    dictText.addEventListener('input', dictStateNote);
+    dictFileBtn.addEventListener('click', () => dictFile.click());
+    dictFile.addEventListener('change', () => {
+      const f = dictFile.files[0];
+      dictFile.value = '';
+      if (!f) return;
+      if (f.size > 64 * 1024 * 1024) {
+        setNote(dictNote, '文件太大（>' + fmtSize(64 * 1024 * 1024) + '）：请用 companion 的「本机 ARCHPR 字典」按行截取，或拆小文件', true);
+        return;
+      }
+      setNote(dictNote, '读取 ' + f.name + '…');
+      f.text().then(text => {
+        const p = M.parseWordlist(text, { maxLines: 1000000 });
+        if (!p.count) { setNote(dictNote, '文件里没有可用的口令行', true); return; }
+        dictCache = { label: f.name, words: p.words, truncated: p.truncated };
+        dictStateNote();
+        if (p.truncated) setNote(dictNote, dictNote.textContent + ' · 超过 1,000,000 行，只取前 1,000,000 行');
+      }).catch(e => setNote(dictNote, '读取失败：' + (e && e.message || e), true));
+    });
+    dictBuiltinBtn.addEventListener('click', () => {
+      const cur = dictText.value.replace(/\s+$/, '');
+      const add = M.BUILTIN_WEAK_PASSWORDS.join('\n');
+      dictText.value = cur ? cur + '\n' + add : add;
+      dictStateNote();
+    });
+    dictClearBtn.addEventListener('click', () => { dictCache = null; dictStateNote(); });
+
+    // 从分析结果收集短线索（EXIF / ZIP 注释 / 文件名 / 引号里的值 / 短字符串）
+    function collectClues() {
+      const r = state.result;
+      const out = new Set();
+      const add = v => {
+        if (typeof v !== 'string') return;
+        const s = v.trim();
+        if (!s || s.length > 64 || /[\r\n]/.test(s)) return;
+        if (/^[0-9a-f]{2}( [0-9a-f]{2})+$/i.test(s)) return;   // 整段 hex，多半不是口令
+        out.add(s);
+      };
+      const quoted = s => {
+        const re = /[“"']([^”"']{1,64})[”"']/g;
+        let m;
+        while ((m = re.exec(String(s || '')))) add(m[1]);
+      };
+      if (r) {
+        for (const f of r.findings || []) {
+          const ty = f.type || '';
+          if (ty === 'xp_tag' || ty === 'filename') add(f.actual);
+          else if (ty === 'zip_comment') String(f.preview || '').split(/\r?\n/).forEach(add);
+          else if (ty === 'exif' || ty === 'id3' || ty === 'wav_info') {
+            for (const ln of String(f.preview || f.detail || '').split(/\r?\n/)) {
+              const m = /^[^:]{1,48}:\s*(.+)$/.exec(ln);
+              if (m) add(m[1]);
+            }
+          } else if (ty === 'strings') {
+            for (const ln of String(f.preview || '').split(/\r?\n/).slice(0, 40)) add(ln);
+          }
+          quoted(f.title);
+        }
+      }
+      return Array.from(out).slice(0, 200);
+    }
+    dictCluesBtn.addEventListener('click', () => {
+      const clues = collectClues();
+      if (!clues.length) { setNote(dictNote, '当前没有分析结果（或没有可用的短线索）', true); return; }
+      const have = new Set(dictText.value.split(/\r?\n/));
+      const fresh = clues.filter(x => !have.has(x));
+      if (!fresh.length) { setNote(dictNote, '线索都已在文本框里（' + clues.length + ' 条）'); return; }
+      const cur = dictText.value.replace(/\s+$/, '');
+      dictText.value = (cur ? cur + '\n' : '') + fresh.join('\n');
+      dictStateNote();
+      setNote(dictNote, dictNote.textContent + ' · 已加入 ' + fresh.length + ' 条线索：' + fresh.slice(0, 6).join(' / ') + (fresh.length > 6 ? ' …' : ''));
+    });
+
+    // 本机 ARCHPR 字典（companion 运行时读取）
+    function refreshLocalDicts() {
+      const c = state.companion;
+      const aw = c.status && c.status.archive_wordlists;
+      const files = (aw && aw.files) || [];
+      const cur = dictLocalSel.value;
+      if (files.length) {
+        dictLocalSel.innerHTML = files.map(f => `<option value="${esc(f.id)}">${esc(f.label || f.name)}（${fmtSize(f.bytes)}）</option>`).join('');
+        if (files.some(f => f.id === cur)) dictLocalSel.value = cur;
+        setNote(dictCpNote, '已连接 companion · ' + files.length + ' 个本机字典');
+      } else {
+        dictLocalSel.innerHTML = '<option value="">（未连接 companion）</option>';
+        setNote(dictCpNote, c.token ? '未发现本机 ARCHPR 字典' : '未连接 companion：可到 Web 扫描页连接，或直接「读入 .txt/.dic」');
+      }
+    }
+    crackSync = refreshLocalDicts;
+    refreshLocalDicts();
+
+    dictLocalLoad.addEventListener('click', async () => {
+      const c = state.companion;
+      const id = dictLocalSel.value;
+      if (!id) { setNote(dictNote, '先到 Web 扫描页连接 companion，再选字典', true); return; }
+      if (!c.token) { setNote(dictNote, 'companion token 为空', true); return; }
+      const limit = Math.max(1, Math.min(1000000, parseInt(dictLimit.value, 10) || 500000));
+      dictLocalLoad.disabled = true;
+      setNote(dictNote, '读取中…');
+      try {
+        const r = await M.companionWordlist(c.url, c.token, id, limit);
+        if (!Array.isArray(r.lines) || !r.lines.length) throw new Error('字典为空');
+        dictCache = { label: r.name || id, words: r.lines, truncated: !!r.truncated };
+        dictStateNote();
+        if (r.truncated) setNote(dictNote, dictNote.textContent + ' · 可调大「最多行」（上限 1,000,000）');
+      } catch (e) {
+        setNote(dictNote, '载入失败：' + (e && e.message || e), true);
+      } finally {
+        dictLocalLoad.disabled = false;
+      }
+    });
+
+    // ---- ZIP 载入与目标条目 ----
+    function kindText(e) {
+      if (!e.encrypted) return '未加密';
+      if (e.kind === 'aes') return 'WinZip AES';
+      if (e.kind === 'strong') return '强加密';
+      return e.burstable ? 'ZipCrypto 加密' : ('ZipCrypto · ' + (e.reason || '不可爆破'));
+    }
+    function refreshArchiveNote() {
+      if (!zipInspect || !zipInspect.ok) { archiveNote.textContent = ''; return; }
+      const es = zipInspect.entries;
+      const encs = es.filter(e => e.encrypted);
+      const lines = ['共 ' + es.length + ' 个条目，加密条目 ' + encs.length + ' 个' +
+        (zipTarget >= 0 && es[zipTarget] ? '；目标：' + es[zipTarget].name + '（ZipCrypto）' : '')];
+      const blocked = encs.filter(e => !e.burstable);
+      if (blocked.length) lines.push('不可爆破：' + blocked.map(e => e.name + ' — ' + (e.reason || e.kind)).join('；'));
+      if (!zipInspect.targets.length) lines.push('没有可爆破的 ZipCrypto 目标（WinZip AES / RAR / 7z 请用外部 ARCHPR 或 hashcat）');
+      archiveNote.textContent = lines.join('\n');
+    }
+    function loadZip(bytes, name, targetIndex) {
+      if (job) stopCrack();
+      let b;
+      try { b = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes); } catch (e) { setStatusEl('无效的文件数据', true); return; }
+      zipBytes = b; zipName = name || 'input.zip';
+      zipInspect = M.zipCrackInspect(b);
+      zipTarget = -1;
+      results.innerHTML = ''; decrypted = null; lastPassword = '';
+      progress.hidden = true; stopBtn.disabled = true; runBtn.disabled = true;
+      pseudoBar.hidden = true;
+      fileNote.textContent = zipName + ' · ' + fmtSize(b.length);
+      if (!zipInspect.ok) {
+        entrySel.innerHTML = '<option value="">（不是 ZIP）</option>';
+        archiveNote.textContent = zipInspect.error || '不是 ZIP';
+        setStatusEl('载入失败：不是 ZIP 文件', true);
+        return;
+      }
+      entrySel.innerHTML = zipInspect.entries.map(e => `<option value="${e.index}"${e.burstable ? '' : ' disabled'}>${esc(e.name)} · ${esc(kindText(e))}</option>`).join('')
+        || '<option value="">（空 ZIP）</option>';
+      let pick = -1;
+      if (Number.isInteger(targetIndex) && zipInspect.entries[targetIndex] && zipInspect.entries[targetIndex].burstable) pick = targetIndex;
+      else if (zipInspect.targets.length) pick = zipInspect.targets[0];
+      if (pick >= 0) { zipTarget = pick; entrySel.value = String(pick); runBtn.disabled = false; }
+      refreshArchiveNote();
+      const ps = zipInspect.pseudo;
+      if (ps && ps.fixable && ps.fixable.length) {
+        pseudoNote.textContent = `检测到伪加密（${ps.fixable.length} 个条目，数据实际未加密）：不用爆破，清除标志位即可解压。`;
+        pseudoBar.hidden = false;
+      }
+      setStatusEl(pick >= 0 ? '已载入：配置攻击方式后点「开始破解」' : '没有可爆破的 ZipCrypto 条目', pick < 0);
+    }
+    entrySel.addEventListener('change', () => {
+      const i = parseInt(entrySel.value, 10);
+      zipTarget = Number.isInteger(i) && zipInspect && zipInspect.entries[i] && zipInspect.entries[i].burstable ? i : -1;
+      if (!job) runBtn.disabled = zipTarget < 0;
+      refreshArchiveNote();
+    });
+    pickBtn.addEventListener('click', () => zipFile.click());
+    zipFile.addEventListener('change', () => {
+      const f = zipFile.files[0];
+      zipFile.value = '';
+      if (!f) return;
+      if (f.size > 64 * 1024 * 1024) { setStatusEl('文件太大（>64MB）', true); return; }
+      f.arrayBuffer().then(buf => loadZip(new Uint8Array(buf), f.name)).catch(e => setStatusEl('读取失败：' + (e && e.message || e), true));
+    });
+    useCurrentBtn.addEventListener('click', () => {
+      if (!state.bytes) { setStatusEl('分析台还没有文件', true); return; }
+      loadZip(state.bytes, (state.result && state.result.name) || (state.file && state.file.name) || 'input.zip');
+    });
+    pseudoFixBtn.addEventListener('click', () => {
+      if (!zipBytes) return;
+      const r = M.repairPseudoZIP(zipBytes);
+      if (!r.ok) { setStatusEl(r.error || '修复失败', true); return; }
+      const name = zipName.replace(/\.zip$/i, '') + '-pseudo.zip';
+      dl(name, r.bytes);
+      $('#viewtabs [data-view="analysis"]').click();
+      analyzeBytes(r.bytes, name);
+      setStatus('已清除伪加密标志并重新分析：' + esc(name));
+    });
+    crackApi = { open: (bytes, name, idx) => loadZip(bytes, name, idx) };
+
+    // ---- 多 Worker 爆破 ----
+    function crackWorkerUrl() {
+      if (crackBlobUrl !== undefined) return crackBlobUrl;
+      try {
+        crackBlobUrl = URL.createObjectURL(new Blob([coreSource(), '\n;\n', CRACK_BOOT], { type: 'text/javascript' }));
+      } catch (e) { crackBlobUrl = null; }
+      return crackBlobUrl;
+    }
+    function spawnCrackWorkers(n) {
+      const url = crackWorkerUrl();
+      if (!url || typeof Worker === 'undefined') return null;
+      const list = [];
+      for (let i = 0; i < n; i++) {
+        try { list.push(new Worker(url)); }
+        catch (e) { for (const w of list) { try { w.terminate(); } catch (_) { /* ignore */ } } return null; }
+      }
+      return list;
+    }
+    function jobChecked(j) {
+      if (!j.fallback) { let s = 0; for (const x of j.ws) s += x.checked; return s; }
+      return j.checked;
+    }
+    function paintCrackProgress(j) {
+      if (job !== j) return;
+      const checked = jobChecked(j);
+      const elapsed = Math.max(0.001, (now() - j.startedAt) / 1000);
+      const speed = checked / elapsed;
+      lastSpeed = speed;
+      progress.value = Math.min(j.total, checked);
+      const pct = j.total ? Math.min(100, checked / j.total * 100) : 0;
+      setStatusEl(`已尝试 ${fmtCount(checked)} / ${fmtCount(j.total)}（${pct.toFixed(1)}%）· ${fmtRate(speed)} · 剩余约 ${fmtDur(speed > 0 ? (j.total - checked) / speed : Infinity)}${j.fallback ? ' · 主线程回退' : ''}`);
+    }
+    function cleanupJob(j) {
+      if (j.paintTimer) clearInterval(j.paintTimer);
+      if (j.fallbackTimer) clearTimeout(j.fallbackTimer);
+      for (const w of j.workers) { try { w.terminate(); } catch (_) { /* ignore */ } }
+      j.workers = [];
+      if (job === j) job = null;
+      runBtn.disabled = zipTarget < 0;
+      stopBtn.disabled = true;
+      entrySel.disabled = false;
+      progress.hidden = true;
+    }
+    function finishJobError(j, msg) {
+      if (job !== j) return;
+      cleanupJob(j);
+      setStatusEl('爆破出错：' + (msg || '未知错误'), true);
+    }
+    function finishNotFound(j) {
+      if (job !== j) return;
+      const checked = jobChecked(j);
+      const elapsed = Math.max(0.001, (now() - j.startedAt) / 1000);
+      cleanupJob(j);
+      setStatusEl(`未找到口令：已尝试 ${fmtCount(checked)} 个候选，用时 ${elapsed.toFixed(1)} 秒（${fmtRate(checked / elapsed)}）`, true);
+      results.innerHTML = '<div class="codec-note">没有命中。可以换一种攻击方式、扩大范围，或把分析线索加入字典再试。</div>';
+    }
+    function finishFound(j, pw) {
+      if (job !== j) return;
+      let ok = false;
+      try { ok = M.zipCryptConfirm(j.prepared, new TextEncoder().encode(pw)); } catch (e) { ok = false; }
+      if (!ok) { finishJobError(j, '候选确认失败（可能是假阳性）'); return; }
+      const checked = jobChecked(j);
+      const elapsed = Math.max(0.001, (now() - j.startedAt) / 1000);
+      lastSpeed = checked / elapsed;
+      cleanupJob(j);
+      lastPassword = pw;
+      setStatusEl(`已找到口令（试了 ${fmtCount(checked)} 个候选 · ${elapsed.toFixed(2)} 秒 · ${fmtRate(lastSpeed)}）`);
+      results.innerHTML = `<div class="rsa-found">
+        <div class="rsa-row"><span class="rsa-key">口令</span><code data-crack-pw>${esc(pw)}</code>
+          <button class="mini" type="button" data-crack-act="copy">复制</button></div>
+        <div class="rsa-row"><span class="rsa-key">操作</span>
+          <button class="btn mini primary" type="button" data-crack-act="decrypt">用此口令解密并提取</button>
+          <span class="cp-note">解出的条目可下载 / 直接分析 / 下载并分析</span></div>
+        <div id="crack-decrypted"></div></div>`;
+    }
+    function runCrackFallback(j) {
+      let si = 0, seg = null, space = null, off = 0;
+      const step = () => {
+        if (job !== j) return;
+        try {
+          if (!seg) {
+            if (si >= j.segments.length) { finishNotFound(j); return; }
+            seg = j.segments[si];
+            space = M.zipCrackCompileSpace(seg.spec);
+            if (!space.ok) { finishJobError(j, space.error || '候选空间无效'); return; }
+            off = 0;
+          }
+          const t0 = now();
+          while (off < seg.count) {
+            const chunk = Math.min(8192, seg.count - off);
+            const r = M.zipCrackRange(j.prepared, space, seg.start + off, chunk);
+            off += r.checked; j.checked += r.checked;
+            if (r.found !== null) { finishFound(j, r.found); return; }
+            if (r.checked === 0) { off = seg.count; break; }
+            if (now() - t0 >= 24) break;
+          }
+          if (off >= seg.count) { seg = null; si++; }
+          j.fallbackTimer = setTimeout(step, 0);
+        } catch (e) {
+          finishJobError(j, String(e && e.message || e));
+        }
+      };
+      j.fallbackTimer = setTimeout(step, 0);
+    }
+    function stopCrack() {
+      if (!job) return;
+      const j = job;
+      const checked = jobChecked(j);
+      const elapsed = Math.max(0.001, (now() - j.startedAt) / 1000);
+      cleanupJob(j);
+      setStatusEl(`已停止：已尝试 ${fmtCount(checked)} 个候选，用时 ${elapsed.toFixed(1)} 秒`);
+    }
+    stopBtn.addEventListener('click', stopCrack);
+    window.addEventListener('pagehide', () => { if (job) cleanupJob(job); });
+
+    function startCrack() {
+      if (job) return;
+      if (!zipBytes || zipTarget < 0) { setStatusEl('先载入一个加密 ZIP 并选择目标条目', true); return; }
+      const prep = M.zipCrackPrepare(zipBytes, zipTarget);
+      if (!prep.ok) { setStatusEl(prep.error || '无法准备爆破', true); return; }
+      let spec, compiled, note = '';
+      if (activeMode === 'dict') {
+        const parsed = M.parseWordlist(dictText.value, { maxLines: 1000000 });
+        let words = (dictCache && dictCache.words.length ? dictCache.words : []).concat(parsed.words);
+        if (!words.length) { setStatusEl('字典为空：粘贴 / 读入候选，或点「填入内置弱口令」', true); return; }
+        if (words.length > 1) {
+          const seen = new Set(), uniq = [];
+          for (const w of words) { if (!seen.has(w)) { seen.add(w); uniq.push(w); } }
+          words = uniq;
+        }
+        spec = { kind: 'dict', words };
+        compiled = { ok: true, count: words.length };
+        if (parsed.truncated) note = '（文本框超过 1,000,000 行，已截断）';
+      } else if (activeMode === 'brute') {
+        spec = bruteSpec();
+        compiled = M.zipCrackCompileSpace(spec);
+      } else {
+        spec = maskSpec();
+        compiled = M.zipCrackCompileSpace(spec);
+      }
+      if (!compiled.ok) { setStatusEl(compiled.error || '候选空间无效', true); return; }
+      const total = compiled.count;
+      if (!total) { setStatusEl('候选数为 0', true); return; }
+      let n = Math.max(1, Math.min(16, parseInt(threadsInput.value, 10) || 4));
+      if (prep.entryData.length > 16 * 1024 * 1024) n = 1;
+      const segments = [];
+      if (spec.kind === 'dict') {
+        const per = Math.max(1, Math.ceil(spec.words.length / n));
+        for (let i = 0; i < spec.words.length; i += per) {
+          const slice = spec.words.slice(i, i + per);
+          segments.push({ spec: { kind: 'dict', words: slice }, start: 0, count: slice.length });
+        }
+      } else {
+        const per = Math.max(1, Math.ceil(total / n));
+        for (let i = 0; i < total; i += per) segments.push({ spec, start: i, count: Math.min(per, total - i) });
+      }
+      results.innerHTML = ''; decrypted = null; lastPassword = '';
+      progress.hidden = false; progress.max = total; progress.value = 0;
+      runBtn.disabled = true; stopBtn.disabled = false; entrySel.disabled = true;
+      const j = {
+        total, startedAt: now(), segments, prepared: prep,
+        workers: [], ws: [], checked: 0, doneCount: 0, paintTimer: null, fallbackTimer: null, fallback: false
+      };
+      job = j;
+      setStatusEl('爆破中…' + note);
+      globalThis.MDZ_DIAG = globalThis.MDZ_DIAG || {};
+      const workers = spawnCrackWorkers(segments.length);
+      if (workers) {
+        j.workers = workers;
+        j.ws = segments.map(() => ({ checked: 0, done: false }));
+        globalThis.MDZ_DIAG.crack = 'on';
+        for (let i = 0; i < workers.length; i++) {
+          if (job !== j) break;
+          const w = workers[i], seg = segments[i];
+          w.onmessage = (ev) => {
+            if (job !== j) return;
+            const d = ev.data || {};
+            if (d.type === 'progress') { j.ws[i].checked = d.checked || 0; return; }
+            if (d.type === 'done') {
+              j.ws[i].checked = d.checked || 0;
+              j.ws[i].done = true;
+              j.doneCount++;
+              if (d.found != null) { finishFound(j, d.found); return; }
+              if (j.doneCount >= j.ws.length) finishNotFound(j);
+              return;
+            }
+            if (d.type === 'error') finishJobError(j, d.error || 'Worker 出错');
+          };
+          w.onerror = () => { if (job === j) finishJobError(j, 'Worker 运行失败'); };
+          try {
+            w.postMessage({ cmd: 'crack', id: i, prepared: prep, spec: seg.spec, start: seg.start, count: seg.count });
+          } catch (e) { finishJobError(j, String(e && e.message || e)); break; }
+        }
+      } else {
+        j.fallback = true;
+        globalThis.MDZ_DIAG.crack = 'off';
+        runCrackFallback(j);
+      }
+      j.paintTimer = setInterval(() => paintCrackProgress(j), 120);
+    }
+    runBtn.addEventListener('click', startCrack);
+
+    // ---- 结果：解密并提取 ----
+    function decryptAndShow() {
+      const box = $('#crack-decrypted');
+      if (!box) return;
+      if (!lastPassword) { box.textContent = '还没有口令'; return; }
+      const res = M.unlockZIP(zipBytes, lastPassword);
+      if (!res.ok) { box.textContent = '解密失败：' + (res.error || ''); return; }
+      decrypted = [];
+      const okRows = [], badRows = [];
+      for (const e of res.entries) {
+        if (e.data) {
+          const i = decrypted.length;
+          decrypted.push(e);
+          okRows.push(`<div class="webrow"><span class="code c2">OK</span><span class="path">${esc(e.name)} · ${fmtSize(e.size)}</span>` +
+            `<span class="meta"><button class="mini" type="button" data-crack-act="dl" data-i="${i}">下载</button> ` +
+            `<button class="mini" type="button" data-crack-act="an" data-i="${i}">直接分析</button> ` +
+            `<button class="mini" type="button" data-crack-act="both" data-i="${i}">下载并分析</button></span></div>`);
+        } else {
+          badRows.push(`<div class="webrow"><span class="code c4">ERR</span><span class="path">${esc(e.name)} · ${esc(e.error || '解密失败')}</span></div>`);
+        }
+      }
+      box.innerHTML = okRows.concat(badRows).join('') || '<div class="codec-note">没有解出任何条目</div>';
+      if (decrypted.length) setStatusEl(`已用口令解出 ${decrypted.length} 个条目`);
+    }
+    results.addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-crack-act]');
+      if (!btn) return;
+      const act = btn.dataset.crackAct;
+      if (act === 'copy') {
+        copyText(lastPassword || '').then(ok => { if (ok) setStatusEl('已复制口令'); else setStatusEl('复制失败：浏览器不给剪贴板权限', true); });
+        return;
+      }
+      if (act === 'decrypt') { decryptAndShow(); return; }
+      const entry = decrypted && decrypted[Number(btn.dataset.i)];
+      if (!entry) return;
+      if (act === 'dl' || act === 'both') dl(entry.name, entry.data);
+      if (act === 'an' || act === 'both') {
+        $('#viewtabs [data-view="analysis"]').click();
+        analyzeBytes(entry.data, entry.name);
+      }
+    });
+    dictStateNote();
+
+    crackOnShow = () => {
+      refreshLocalDicts();
+      if (!zipBytes && state.bytes) {
+        const ins = M.zipCrackInspect(state.bytes);
+        if (ins.ok) loadZip(state.bytes, (state.result && state.result.name) || (state.file && state.file.name) || 'input.zip');
+      }
+      const c = state.companion;
+      if (c.token && !c.status) {
+        M.companionStatus(c.url, c.token).then(st => { c.status = st; c.error = ''; syncCompanionUI(); }).catch(() => {});
+      }
+    };
+  }
+
   // ---------- 版本说明 ----------
   function renderAbout() {
     const box = $('#pane-about');
@@ -4045,6 +4668,7 @@
     bindCipher();
     bindCrypto();
     bindWeb();
+    bindCrack();
     bindNodeEditor();
     $('#analyze').addEventListener('click', () => {
       if (!state.busy) runCurrentAnalysis();

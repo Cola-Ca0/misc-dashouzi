@@ -69,6 +69,17 @@
       ]
     },
     {
+      group: '压缩包破解',
+      items: [
+        'ZIP 传统加密（ZipCrypto）口令恢复：字典 / 暴力 / 掩码三种攻击，纯浏览器多 Worker 并行，带进度、速率、预计剩余与随时停止；Worker 不可用时退回主线程',
+        '掩码语法：?d 数字、?l 小写、?u 大写、?s 符号、?a 全部可打印 ASCII、?1–?4 自定义字符集、?? 转义字面 ?；暴力按字符集勾选 + 长度范围穷举',
+        '字典来源：粘贴 / 上传 .txt/.dic、内置弱口令、从分析结果收集线索、本机 ARCHPR 字典（companion 运行时读取 pinyin_all / keyboard_all / digit_and_letter_top1000 / StrongPassword / english.dic / dict.txt，按行截取）',
+        '命中后「用此口令解密并提取」：解出的条目可下载 / 直接分析 / 下载并分析；分析台的加密 ZIP 发现带「去爆破」入口',
+        '伪加密检测与一键修复：本地头 / 中央目录加密标志不一致或数据实际未加密时，清除标志位直接解压并继续分析',
+        '边界：只爆破 ZIP 传统加密（method 0 / 8 / 14）；WinZip AES、强加密、RAR、7z 明确提示外部工具（hashcat -m 13600 / ARCHPR / bkcrack）'
+      ]
+    },
+    {
       group: '通用',
       items: [
         '魔数识别 + 扩展名对账（真身与扩展名不符时点名）',
@@ -88,6 +99,21 @@
   ];
 
   const CHANGELOG = [
+    {
+      version: '1.5.0', date: '2026-12-23', title: 'ZIP 压缩包破解：字典 / 暴力 / 掩码',
+      added: [
+        '新顶层「压缩包破解」页：ZIP 传统加密（ZipCrypto）口令恢复，字典 / 暴力 / 掩码三种攻击，纯浏览器多 Worker 并行，带进度、速率、ETA 与停止；Worker 不可用时回退主线程',
+        '掩码：?d ?l ?u ?s ?a、?1–?4 自定义字符集、?? 转义；暴力：数字 / 小写 / 大写 / 符号 / 空格 / 自定义字符集 + 最小–最大长度',
+        '字典四来源：粘贴 / 上传 .txt/.dic、内置弱口令、「从分析结果收集线索」、本机 ARCHPR 字典（companion 新增 /api/wordlists 与 /api/wordlist，运行时读取 pinyin_all 等 6 个文件，按行截取）',
+        '命中后「用此口令解密并提取」，解出的条目可下载 / 直接分析 / 下载并分析；分析台的加密 ZIP 发现新增「去爆破」按钮',
+        '伪加密检测与一键修复（本地头 / 中央目录标志不一致，或数据实际未加密）：清除 bit0 即可直接解压',
+        'companion 0.8.0：/api/status 增加 archive_wordlists；/api/wordlists、/api/wordlist?name=&limit= 列出 / 读取本机 ARCHPR 字典（白名单 + 流式按行读取，不整文件载入）'
+      ],
+      fixed: [
+        '10-inflate 导出单字节 CRC 步进 crc32Byte，ZipCrypto 密钥表与 CRC 表共用同一实现',
+        'ZIP 条目发现新增伪加密识别与「去爆破」入口；通用 finding 增加 crack 字段'
+      ]
+    },
     {
       version: '1.4.0', date: '2026-12-23', title: 'Web 扫描：目录扫描 + 端口扫描',
       added: [

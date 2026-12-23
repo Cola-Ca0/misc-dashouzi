@@ -62,6 +62,7 @@
         <button class="vtab" data-view="codec">编码工具</button>
         <button class="vtab" data-view="nodes">节点编辑器</button>
         <button class="vtab" data-view="web">Web 扫描</button>
+        <button class="vtab" data-view="crack">压缩包破解</button>
         <button class="vtab" data-view="about">版本说明</button>
       </div>
       <div class="spacer"></div>
@@ -359,6 +360,83 @@
         </div>
         <div class="codec-results" id="web-port-results"></div>
       </form>
+    </div>
+
+    <div class="crackpane" id="pane-crack" style="display:none">
+      <div class="codecbar" aria-label="压缩包破解文件">
+        <button class="mini" id="crack-use-current" type="button">使用当前文件</button>
+        <button class="mini" id="crack-pick" type="button">选择 ZIP 文件…</button>
+        <input type="file" id="crack-file" accept=".zip,application/zip" hidden>
+        <span class="cp-note" id="crack-file-note" role="status">还没有载入 ZIP</span>
+        <span class="spacer"></span>
+        <label>目标条目 <select id="crack-entry"><option value="">（先载入 ZIP）</option></select></label>
+      </div>
+      <div class="cp-note" id="crack-archive-note"></div>
+      <div class="codecbar" id="crack-pseudo-bar" hidden>
+        <span class="cp-note" id="crack-pseudo-note"></span>
+        <button class="btn mini" id="crack-pseudo-fix" type="button">清除伪加密并分析</button>
+      </div>
+
+      <div class="codecbar" aria-label="攻击方式">
+        <button class="mini" id="crack-mode-dict" type="button" aria-pressed="true">字典</button>
+        <button class="mini" id="crack-mode-brute" type="button" aria-pressed="false">暴力</button>
+        <button class="mini" id="crack-mode-mask" type="button" aria-pressed="false">掩码</button>
+        <span class="spacer"></span>
+        <span class="cp-note">纯本机 ZipCrypto 破解；WinZip AES / RAR / 7z 不在范围内（识别后提示外部工具）</span>
+      </div>
+
+      <div class="codec-mode crack-mode" id="crack-dict">
+        <div class="codecbar">
+          <button class="btn mini" id="crack-dict-file-btn" type="button">读入 .txt/.dic</button>
+          <input type="file" id="crack-dict-file" accept=".txt,.dic,.lst,.chr,text/plain" hidden>
+          <button class="btn mini" id="crack-dict-builtin" type="button">填入内置弱口令</button>
+          <button class="btn mini" id="crack-dict-clues" type="button">从分析结果收集线索</button>
+          <button class="btn mini" id="crack-dict-clear-cache" type="button" hidden>清除已载入</button>
+        </div>
+        <textarea id="crack-dict-text" rows="6" spellcheck="false" placeholder="每行一个候选口令（UTF-8）……也可以点上面的按钮读入文件 / 内置弱口令 / 收集线索"></textarea>
+        <div class="codecbar">
+          <label>本机 ARCHPR 字典 <select id="crack-dict-local"><option value="">（未连接 companion）</option></select></label>
+          <label>最多行 <input id="crack-dict-limit" type="number" min="1" max="1000000" value="600000"></label>
+          <button class="btn mini" id="crack-dict-local-load" type="button">载入</button>
+          <span class="cp-note" id="crack-dict-cp" role="status"></span>
+        </div>
+        <div class="cp-note" id="crack-dict-note" role="status"></div>
+      </div>
+
+      <div class="codec-mode crack-mode" id="crack-brute" hidden>
+        <div class="codecbar">
+          <label><input type="checkbox" id="crack-cs-digits" checked> 数字</label>
+          <label><input type="checkbox" id="crack-cs-lower"> 小写</label>
+          <label><input type="checkbox" id="crack-cs-upper"> 大写</label>
+          <label><input type="checkbox" id="crack-cs-symbols"> 符号</label>
+          <label><input type="checkbox" id="crack-cs-space"> 空格</label>
+          <label>自定义 <input id="crack-brute-custom" type="text" spellcheck="false" placeholder="额外字符" autocomplete="off"></label>
+          <label>长度 <input id="crack-brute-min" type="number" min="1" max="32" value="1"> –
+            <input id="crack-brute-max" type="number" min="1" max="32" value="4"></label>
+        </div>
+        <div class="cp-note" id="crack-brute-note" role="status"></div>
+      </div>
+
+      <div class="codec-mode crack-mode" id="crack-mask" hidden>
+        <div class="codecbar">
+          <label>掩码 <input id="crack-mask-input" type="text" spellcheck="false" autocomplete="off" placeholder="例如 ?d?d?d?d 或 flag?l?d"></label>
+          <label>?1 <input id="crack-mask-c1" type="text" spellcheck="false" autocomplete="off" placeholder="自定义字符集"></label>
+          <label>?2 <input id="crack-mask-c2" type="text" spellcheck="false" autocomplete="off"></label>
+          <label>?3 <input id="crack-mask-c3" type="text" spellcheck="false" autocomplete="off"></label>
+          <label>?4 <input id="crack-mask-c4" type="text" spellcheck="false" autocomplete="off"></label>
+        </div>
+        <div class="cp-note">?d 数字 · ?l 小写 · ?u 大写 · ?s 符号（不含空格）· ?a 全部可打印 ASCII（含空格）· ?1–?4 自定义 · ?? 表示字面 ? · 其余字符按字面量</div>
+        <div class="cp-note" id="crack-mask-note" role="status"></div>
+      </div>
+
+      <div class="codecbar" aria-label="破解运行">
+        <label>线程 <input id="crack-threads" type="number" min="1" max="16" value="4"></label>
+        <button class="btn mini primary" id="crack-run" type="button" disabled>开始破解</button>
+        <button class="btn mini" id="crack-stop" type="button" disabled>停止</button>
+        <progress id="crack-progress" max="1" value="0" aria-label="破解进度" hidden></progress>
+        <span class="cp-note" id="crack-status" role="status">选择 ZIP 文件并配置攻击方式</span>
+      </div>
+      <div class="codec-results" id="crack-results"></div>
     </div>
 
     <aside class="pv" id="pv">

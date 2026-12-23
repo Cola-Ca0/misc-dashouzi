@@ -134,6 +134,23 @@
     }, 10000);
   }
 
+  // 本机 ARCHPR 字典（只读；运行时经 companion 读取，不复制进仓库）
+  function companionWordlists(base, token) {
+    return request(base, token, '/api/wordlists', {
+      method: 'GET',
+      headers: { 'X-MDZ-Token': token }
+    }, 15000);
+  }
+
+  function companionWordlist(base, token, name, limit) {
+    let q = '?name=' + encodeURIComponent(String(name || ''));
+    if (limit) q += '&limit=' + encodeURIComponent(String(limit));
+    return request(base, token, '/api/wordlist' + q, {
+      method: 'GET',
+      headers: { 'X-MDZ-Token': token }
+    }, 60000);
+  }
+
   // 页面关闭时告诉 companion 收摊；keepalive 让它能在 unload 阶段发出去
   function companionBye(base, token) {
     return request(base, token, '/api/bye', {
@@ -177,6 +194,6 @@
   Object.assign(MDZ, {
     COMPANION_DEFAULT_URL, MAX_COMPANION_UPLOAD,
     b64encode, b64encodeAsync, normalizeUrl, companionUrlAllowed, companionStatus, companionRun, companionBye, manualCommands,
-    companionScanStart, companionScanStatus, companionScanStop
+    companionScanStart, companionScanStatus, companionScanStop, companionWordlists, companionWordlist
   });
 })(typeof globalThis !== 'undefined' ? globalThis : this);

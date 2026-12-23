@@ -1690,6 +1690,85 @@ def fixture_zip_lzma():
     return buf.getvalue()
 
 
+# ---------- ZipCrypto fixtures（传统 PKWARE 加密；Python zipfile 只读不写，自己实现写入端） ----------
+def _zc_update(keys, c):
+    k0, k1, k2 = keys
+    k0 = (zlib.crc32(bytes([c]), k0 ^ 0xFFFFFFFF) ^ 0xFFFFFFFF) & 0xFFFFFFFF
+    k1 = ((k1 + (k0 & 0xFF)) * 134775813 + 1) & 0xFFFFFFFF
+    k2 = (zlib.crc32(bytes([(k1 >> 24) & 0xFF]), k2 ^ 0xFFFFFFFF) ^ 0xFFFFFFFF) & 0xFFFFFFFF
+    return k0, k1, k2
+
+
+def _zc_keys(password: bytes):
+    keys = (0x12345678, 0x23456789, 0x34567890)
+    for c in password:
+        keys = _zc_update(keys, c)
+    return keys
+
+
+def _zc_encrypt(data: bytes, keys):
+    out = bytearray(len(data))
+    for i, c in enumerate(data):
+        temp = (keys[2] | 2) & 0xFFFFFFFF
+        k = ((temp * (temp ^ 1)) >> 8) & 0xFF
+        keys = _zc_update(keys, c)
+        out[i] = c ^ k
+    return bytes(out)
+
+
+def _zipcrypto_bytes(name: str, data: bytes, password: str, method: int = 0, descriptor: bool = False) -> bytes:
+    """ZipCrypto 加密 ZIP（确定性头 11 字节 + 校验字节，方便测试比对）。"""
+    crc = zlib.crc32(data) & 0xFFFFFFFF
+    if method == 8:
+        co = zlib.compressobj(9, zlib.DEFLATED, -15)
+        comp = co.compress(data) + co.flush()
+    else:
+        comp = data
+    dos_time, dos_date = 0x4A5B, 0x5A21
+    check = ((dos_time >> 8) & 0xFF) if descriptor else ((crc >> 24) & 0xFF)
+    hdr = bytes([(i * 37 + 11) & 0xFF for i in range(11)]) + bytes([check])
+    enc = _zc_encrypt(hdr + comp, _zc_keys(password.encode("utf-8")))
+    flags = 0x0001 | (0x0008 if descriptor else 0)
+    nameb = name.encode("utf-8")
+    local_crc = 0 if descriptor else crc
+    local_csize = 0 if descriptor else len(enc)
+    local_usize = 0 if descriptor else len(data)
+    out = struct.pack("<IHHHHHIIIHH", 0x04034B50, 20, flags, method, dos_time, dos_date,
+                      local_crc, local_csize, local_usize, len(nameb), 0) + nameb + enc
+    if descriptor:
+        out += struct.pack("<IIII", 0x08074B50, crc, len(enc), len(data))
+    cd_off = len(out)
+    out += struct.pack("<IHHHHHHIIIHHHHHII", 0x02014B50, 20, 20, flags, method, dos_time, dos_date,
+                       crc, len(enc), len(data), len(nameb), 0, 0, 0, 0, 0, 0) + nameb
+    out += struct.pack("<IHHHHIIH", 0x06054B50, 0, 0, 1, 1, 46 + len(nameb), cd_off, 0)
+    return out
+
+
+def fixture_zipcrypto_stored():
+    return _zipcrypto_bytes("flag.txt", b"flag{zipcrypto_stored}", "1234")
+
+
+def fixture_zipcrypto_deflate():
+    return _zipcrypto_bytes("secret.txt", b"flag{zipcrypto_deflate} " * 4, "ctf2026", method=8)
+
+
+def fixture_zipcrypto_desc():
+    return _zipcrypto_bytes("desc.txt", b"flag{zipcrypto_desc}", "9", method=8, descriptor=True)
+
+
+def fixture_zip_pseudo():
+    """伪加密：数据是明文，但本地头与中央目录都被置了加密标志 bit0。"""
+    import zipfile
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_STORED) as z:
+        _zip_add(z, "flag.txt", b"flag{zip_pseudo}", zipfile.ZIP_STORED)
+    b = bytearray(buf.getvalue())
+    b[6] |= 0x01
+    cd = b.find(b"PK\x01\x02")
+    b[cd + 8] |= 0x01
+    return bytes(b)
+
+
 def fixture_zw_text():
     """零宽字符隐写：U+200B=0 / U+200C=1，拼出 ASCII。"""
     msg = b"flag{zero_width}"
@@ -2131,6 +2210,10 @@ FIXTURES = [
     ("zip_descriptor.zip", fixture_zip_descriptor, ["descriptor.txt", "flag{zip_descriptor}"]),
     ("zip_comment.zip", fixture_zip_comment, ["ZIP 注释", "flag{zip_comment}"]),
     ("zip_lzma.zip", fixture_zip_lzma, ["lz.txt"]),
+    ("zipcrypto_stored.zip", fixture_zipcrypto_stored, ["ZipCrypto 加密"]),
+    ("zipcrypto_deflate.zip", fixture_zipcrypto_deflate, ["ZipCrypto 加密"]),
+    ("zipcrypto_desc.zip", fixture_zipcrypto_desc, ["ZipCrypto 加密", "数据描述符"]),
+    ("zip_pseudo.zip", fixture_zip_pseudo, ["伪加密", "flag{zip_pseudo}"]),
     ("zero_width.txt", fixture_zw_text, ["零宽字符隐写", "flag{zero_width}"]),
     ("qr_flag.png", fixture_qr, ["二维码", "flag{qr_builtin}"]),
     ("qr_flag_rot.png", fixture_qr_rot, ["二维码", "flag{qr_builtin}"]),
@@ -2184,7 +2267,7 @@ CORE_MODULES = [
     "00-util.js", "10-inflate.js", "12-encode.js", "13-lzma.js", "14-qr.js", "15-bar.js",
     "16-rsa.js", "17-quadgrams.js", "18-classic.js", "19-xor.js",
     "20-png.js", "30-jpeg.js", "40-bmp.js", "50-formats.js", "52-carrier.js", "53-pdf.js",
-    "55-archives.js", "60-scan.js", "61-drawn.js", "62-audio.js", "64-pcap.js", "65-diff.js",
+    "55-archives.js", "56-zipcrack.js", "60-scan.js", "61-drawn.js", "62-audio.js", "64-pcap.js", "65-diff.js",
     "66-spectrum.js", "70-analyze.js", "75-companion.js", "76-changelog.js", "78-nodes.js",
 ]
 

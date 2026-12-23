@@ -17,6 +17,7 @@
   "52-carrier.js",
   "53-pdf.js",
   "55-archives.js",
+  "56-zipcrack.js",
   "60-scan.js",
   "61-drawn.js",
   "62-audio.js",
@@ -28,5 +29,5 @@
   "76-changelog.js",
   "78-nodes.js"
  ],
- "version": "1.4.0"
+ "version": "1.5.0"
 }

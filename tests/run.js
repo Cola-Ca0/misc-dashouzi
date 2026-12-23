@@ -1282,6 +1282,108 @@ console.log('\n== 产物另存名 ==');
   check('未知格式不另给', M.alternateName('a.bin', Buffer.from([1, 2, 3, 4, 5, 6])) === '',
     M.alternateName('a.bin', Buffer.from([1, 2, 3, 4, 5, 6])));
 }
+console.log('\n== ZIP 口令破解 ==');
+{
+  const fix = n => fs.readFileSync(path.join(__dirname, 'fixtures', n));
+  const zs = fix('zipcrypto_stored.zip');
+  const zd = fix('zipcrypto_deflate.zip');
+  const zdesc = fix('zipcrypto_desc.zip');
+  const zp = fix('zip_pseudo.zip');
+  const enc = new TextEncoder();
+
+  const ins = M.zipCrackInspect(zs);
+  check('ZIP 加密条目被识别为可爆破 ZipCrypto', ins.ok && ins.targets.length === 1 && ins.entries[0].kind === 'zipcrypto' && ins.entries[0].burstable,
+    JSON.stringify(ins.entries));
+  const prep = M.zipCrackPrepare(zs, 0);
+  check('zipCrackPrepare 取出 12 字节头与校验字节', prep.ok && prep.header.length === 12 && prep.checkByte === ((M.parseZIP(zs).entries[0].crc >>> 24) & 0xFF));
+  check('zipCryptCheck 口令正确/错误', M.zipCryptCheck(prep.header, prep.checkByte, enc.encode('1234')) &&
+    !M.zipCryptCheck(prep.header, prep.checkByte, enc.encode('1235')));
+  check('zipCryptConfirm 全量确认', M.zipCryptConfirm(prep, enc.encode('1234')) && !M.zipCryptConfirm(prep, enc.encode('1235')));
+  check('非加密 ZIP 不进入爆破', (() => { const p = M.zipCrackPrepare(fix('zip_plain.zip'), 0); return p.ok === false; })());
+
+  const spMask = M.zipCrackCompileSpace({ kind: 'mask', mask: '?d?d?d?d' });
+  check('mask 编译计数 10000', spMask.ok && spMask.count === 10000, spMask.error || String(spMask.count));
+  const rMask = M.zipCrackRange(prep, spMask, 0, spMask.count);
+  check('mask ?d?d?d?d 命中 1234', rMask.found === '1234' && rMask.checked === 1235, JSON.stringify(rMask));
+
+  const prepD = M.zipCrackPrepare(zd, 0);
+  const spDict = M.zipCrackCompileSpace({ kind: 'dict', words: ['nope', 'ctf2026', 'also-nope'] });
+  const rDict = M.zipCrackRange(prepD, spDict, 0, spDict.count);
+  check('字典命中 ctf2026（deflate 条目）', rDict.found === 'ctf2026' && rDict.checked === 2, JSON.stringify(rDict));
+
+  const prepDesc = M.zipCrackPrepare(zdesc, 0);
+  check('bit3 数据描述符走 DOS 时间高字节校验', prepDesc.dataDescriptor && prepDesc.checkByte === 0x4A, String(prepDesc.checkByte));
+  const spBrute = M.zipCrackCompileSpace({ kind: 'brute', charset: '0123456789', minLen: 1, maxLen: 2 });
+  const rBrute = M.zipCrackRange(prepDesc, spBrute, 0, spBrute.count);
+  check('暴力 1–2 位数字命中 9', spBrute.count === 110 && rBrute.found === '9' && rBrute.checked === 10, JSON.stringify({ c: spBrute.count, r: rBrute }));
+
+  {
+    const sp = M.zipCrackCompileSpace({ kind: 'mask', mask: '?d?d?d?d' });
+    let found = null, total = 0;
+    for (let s = 0; s < sp.count && !found; s += 997) {
+      const rr = M.zipCrackRange(prep, sp, s, 997);
+      total += rr.checked;
+      if (rr.found) found = rr.found;
+    }
+    check('区间切分等价（分片枚举仍命中）', found === '1234' && total === 1235, JSON.stringify({ found, total }));
+    const empty = M.zipCrackRange(prep, sp, sp.count + 5, 10);
+    check('区间越界返回空结果', empty.found === null && empty.checked === 0);
+  }
+
+  check('掩码 ?? 转义与自定义 ?1', M.zipCrackCompileSpace({ kind: 'mask', mask: '??a?1', custom: { 1: 'xyz' } }).count === 3);
+  check('掩码自定义 ?2 未定义报错', /未定义/.test(M.zipCrackCompileSpace({ kind: 'mask', mask: '?2' }).error || ''));
+  check('掩码未知符号报错', /未知掩码符号/.test(M.zipCrackCompileSpace({ kind: 'mask', mask: '?q' }).error || ''));
+  check('掩码无可变位置报错', /可变位置/.test(M.zipCrackCompileSpace({ kind: 'mask', mask: 'flag' }).error || ''));
+  check('掩码 ?a 是 95 个可打印 ASCII', M.zipCrackCompileSpace({ kind: 'mask', mask: '?a' }).count === 95);
+  check('掩码 ?s 不含字母数字和空格', (() => {
+    const sp = M.zipCrackCompileSpace({ kind: 'mask', mask: '?s' });
+    return sp.ok && sp.variants[0].positions[0].chars.every(c => !/[A-Za-z0-9 ]/.test(c));
+  })());
+  check('暴力长度范围计数（2 字符集 1–2 位 = 6）', M.zipCrackCompileSpace({ kind: 'brute', charset: 'ab', minLen: 1, maxLen: 2 }).count === 6);
+  check('暴力空字符集报错', /字符集为空/.test(M.zipCrackCompileSpace({ kind: 'brute', charset: '', minLen: 1, maxLen: 2 }).error || ''));
+  check('暴力长度倒置报错', /最大长度/.test(M.zipCrackCompileSpace({ kind: 'brute', charset: 'ab', minLen: 3, maxLen: 2 }).error || ''));
+  check('掩码中文按 UTF-8 计入口令', (() => {
+    const sp = M.zipCrackCompileSpace({ kind: 'mask', mask: '?d中' });
+    return sp.ok && sp.count === 10 && sp.variants[0].positions[1].bytes[0].length === 3;
+  })());
+
+  const un = M.unlockZIP(zd, 'ctf2026');
+  check('unlockZIP 解出明文', un.ok && un.okCount === 1 && Buffer.from(un.entries[0].data).toString().indexOf('flag{zipcrypto_deflate}') === 0);
+  check('unlockZIP 错口令报错', M.unlockZIP(zs, '9999').okCount === 0);
+
+  const pi = M.zipPseudoInfo(zp);
+  check('伪加密被识别且可修', pi.ok && pi.fixable.length === 1 && pi.fixable[0].plainOk);
+  const rep = M.repairPseudoZIP(zp);
+  check('repairPseudoZIP 清标志位后能直接解', rep.ok && rep.fixed.length === 1 && M.parseZIP(rep.bytes).entries[0].encrypted === false &&
+    M.auditZIP(rep.bytes, 'x.zip').artifacts.some(a => a.bytes && Buffer.from(a.bytes).toString() === 'flag{zip_pseudo}'));
+  check('repairPseudoZIP 不修改输入', Buffer.compare(zp, fix('zip_pseudo.zip')) === 0 && M.parseZIP(zp).entries[0].encrypted === true);
+  const ap = M.analyze(zp, 'zip_pseudo.zip', { flagFormat: 'flag{}' });
+  check('伪加密分析出 flag 并带修复建议', M.flags(ap).indexOf('flag{zip_pseudo}') >= 0 && ap.findings.some(f => f.type === 'zip_pseudo' && f.repair));
+  const az = M.analyze(zs, 'zipcrypto_stored.zip', { flagFormat: 'flag{}' });
+  check('加密 ZIP 发现带去爆破入口', az.findings.some(f => f.type === 'zip_entry' && f.crack && f.crack.index === 0));
+
+  {
+    const ez = M.parseZIP(zs);
+    const aes = new Uint8Array(zs);
+    aes[ez.entries[0].offset + 8] = 99; aes[ez.entries[0].offset + 9] = 0;
+    aes[ez.eocd.cdOffset + 10] = 99; aes[ez.eocd.cdOffset + 11] = 0;
+    const ai = M.zipCrackInspect(aes);
+    check('WinZip AES 被识别且拒绝爆破', ai.entries[0].kind === 'aes' && ai.targets.length === 0 && /AES/.test(M.zipCrackPrepare(aes, 0).error || ''));
+    const strong = new Uint8Array(zs);
+    strong[ez.entries[0].offset + 6] |= 0x40;
+    strong[ez.eocd.cdOffset + 8] |= 0x40;
+    const si = M.zipCrackInspect(strong);
+    check('strong encryption 标志拒绝爆破', si.entries[0].kind === 'strong' && si.targets.length === 0);
+  }
+
+  const wl = M.parseWordlist('\uFEFFa\r\nb\n\nb\na\n' + 'x'.repeat(300) + '\n', { maxLines: 10 });
+  check('词表解析去 CR、空行、去重、挡超长', wl.count === 2 && wl.words[0] === 'a' && wl.words[1] === 'b' && wl.dupes === 2 && wl.dropped === 1,
+    JSON.stringify(wl));
+  const wt = M.parseWordlist('a\nb\nc\nd\n', { maxLines: 3 });
+  check('词表截断标记', wt.count === 3 && wt.truncated === true);
+  check('内置弱口令表非空且互异', M.BUILTIN_WEAK_PASSWORDS.length > 100 &&
+    new Set(M.BUILTIN_WEAK_PASSWORDS).size === M.BUILTIN_WEAK_PASSWORDS.length);
+}
 console.log('\n== bzip2 ==');
 {
   const f = fs.readFileSync(path.join(__dirname, 'fixtures', 'bzip2_text.bz2'));
@@ -2058,6 +2160,11 @@ async function checkAsyncFeatures() {
       seenFetch[1].url === 'http://127.0.0.1:8765/api/scan/status?id=a%20b%2Fc' && seenFetch[1].method === 'GET' && seenFetch[1].headers['X-MDZ-Token'] === 'tok123');
     check('companionScanStop 走 /api/scan/stop',
       seenFetch[2].url === 'http://127.0.0.1:8765/api/scan/stop' && seenFetch[2].method === 'POST' && JSON.parse(seenFetch[2].body).id === 'J 1');
+    await M.companionWordlists('http://127.0.0.1:8765', 'tok123');
+    await M.companionWordlist('http://127.0.0.1:8765', 'tok123', 'pinyin_all', 500);
+    check('companionWordlists / companionWordlist 路径与参数编码',
+      seenFetch[3].url === 'http://127.0.0.1:8765/api/wordlists' && seenFetch[3].headers['X-MDZ-Token'] === 'tok123' &&
+      seenFetch[4].url === 'http://127.0.0.1:8765/api/wordlist?name=pinyin_all&limit=500' && seenFetch[4].method === 'GET');
     const noKind = await Promise.resolve().then(() => M.companionScanStart('http://127.0.0.1:8765', 'tok123', { params: {} })).then(() => false, () => true);
     const nonLoop = await M.companionScanStatus('http://example.com', 'tok123', 'x').then(() => false, () => true);
     check('扫描客户端拒绝缺 kind 与非回环地址', noKind && nonLoop);

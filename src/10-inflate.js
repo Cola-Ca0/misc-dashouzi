@@ -27,6 +27,11 @@
     return (c ^ 0xFFFFFFFF) >>> 0;
   }
 
+  // 单字节 CRC 步进（入参/返回都是未取反的寄存器值）：ZipCrypto 密钥表要逐步喂字节
+  function crc32Byte(crc, byte) {
+    return (CRC_TABLE[(crc ^ byte) & 0xFF] ^ (crc >>> 8)) >>> 0;
+  }
+
   // ---------- Adler32 ----------
   function adler32(input) {
     const b = toU8(input);
@@ -593,7 +598,7 @@
   }
 
   Object.assign(MDZ, {
-    crc32, adler32, inflateRaw, inflateZlib, inflateGzip, inflateBzip2,
+    crc32, crc32Byte, adler32, inflateRaw, inflateZlib, inflateGzip, inflateBzip2,
     isZlibHeader, isLzmaAlone, findStreamSignatures, crc32Brute
   });
 })(typeof globalThis !== 'undefined' ? globalThis : this);

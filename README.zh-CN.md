@@ -1,4 +1,4 @@
-# misc大手子 v1.4.0
+# misc大手子 v1.5.0
 
 [English](README.md) · **中文**
 
@@ -40,7 +40,7 @@
 
 ## 版本说明页
 
-顶栏最后一个标签「版本说明」是独立页面：上面是当前能力总表（图像 / 压缩与容器 / 音频与流量 / Crypto 求解 / Web 扫描 / 通用），
+顶栏最后一个标签「版本说明」是独立页面：上面是当前能力总表（图像 / 压缩与容器 / 音频与流量 / Crypto 求解 / Web 扫描 / 压缩包破解 / 通用），
 下面是逐版本更新记录，每版分「新增」与「修复」两栏，当前版本会高亮。内容来自 `src/76-changelog.js`。
 
 ## 文件头被削 / 开头多字节修复
@@ -66,7 +66,8 @@
 | zbarimg | **二维码解码已内置**（Otsu → 寻像图形 → 仿射采样 → 去掩码 → 拆交织 → 读段；不做 RS 纠错）；**一维条码也已内置** |
 | xz / lzma | **LZMA 单独格式解压已内置**，扫描到就自动解压并递归分析 |
 | steghide | 仍需外部程序（算法本身没法用 LSB 穷举代替） |
-| bkcrack | 仍需外部程序（ZIP 条目列表已内置） |
+| bkcrack | 仍需外部程序（ZIP 条目列表已内置；已知明文攻击见手动命令模板） |
+| ARCHPR（字典 / 暴力 / 掩码） | **「压缩包破解」页已内置**：ZIP 传统加密（ZipCrypto）的字典 / 暴力 / 掩码纯浏览器爆破；WinZip AES / RAR / 7z 仍需外部 ARCHPR 或 hashcat |
 | dirsearch | 「Web 扫描 → 目录扫描」在 companion 里实现（线程 + 软 404 基准）；「全部字典」直接读本机 dirsearch 的 `db/dicc.txt` |
 | nmap（端口扫描部分） | 「Web 扫描 → 端口扫描」：TCP connect + 服务名 + banner（不做 SYN 扫描 / 指纹） |
 
@@ -158,6 +159,17 @@
 - MP3：ID3v2.2/2.3/2.4 文本帧、APIC、ID3v1、帧表/Xing/LAME、帧头比特信道；波形与频谱由浏览器解码 PCM 后生成
 - PCAP/PCAPNG：四种 magic、SHB/IDB/EPB/SPB、Ethernet/raw-IP/SLL/NULL、IPv4/IPv6、TCP 乱序重组、UDP、DNS、HTTP、**HTTP 对象提取**（Content-Length / chunked / multipart）、USB HID 键盘流量、ICMP/ICMPv6、TTL 异常、尾挂
 
+**压缩包破解（「压缩包破解」页）**
+- ZIP 传统加密（ZipCrypto）口令恢复：**字典 / 暴力 / 掩码**三种攻击，纯浏览器多 Worker 并行（默认线程数 = CPU 核数，最多 16，可调；条目 >16MB 自动降为单线程）
+- 掩码：`?d` 数字、`?l` 小写、`?u` 大写、`?s` 符号（不含空格）、`?a` 全部可打印 ASCII（含空格）、`?1–?4` 自定义字符集、`??` 表示字面 `?`；其余字符按字面量（非 ASCII 按 UTF-8）
+- 暴力：数字 / 小写 / 大写 / 符号 / 空格 / 自定义字符集 + 最小–最大长度（1–32）
+- 字典四来源：粘贴 / 上传 `.txt/.dic`（≤64MB、上限 1,000,000 行）、内置弱口令（约 190 条）、「从分析结果收集线索」（EXIF XP 标签、ZIP 注释、文件名、EXIF 键值、短字符串、标题引号里的话）、本机 ARCHPR 字典（companion 运行时读取，见下）
+- 字典命中后「用此口令解密并提取」：解出的条目可下载 / 直接分析 / 下载并分析（分析台按普通文件继续递归）；分析台的加密 ZIP 条目发现里带「去爆破」按钮，一键带入当前文件与目标条目
+- 进度条 + 已尝试 / 总数 / 速率 / 预计剩余，随时停止；Worker 建不起来时自动退回主线程（时间片分批）；命中候选再做一次全量解密 + CRC 确认，防 1/256 校验字节假阳性
+- 伪加密检测与一键修复：本地头 / 中央目录的加密标志 bit0 不一致，或数据实际未加密（明文解压 + CRC 通过）时，给出修复副本并可直接分析
+- 本机 ARCHPR 字典（需 companion 0.8.0+）：`/api/wordlists` 列出 `Z:\laragon\ctf\tools\Misc\ARCHPR` 下 6 个字典，`/api/wordlist?name=&limit=` 按行截取（默认 600000 行、上限 1,000,000 行；目录可用环境变量 `MDZ_ARCHPR_DIR` 覆盖）；字典文件运行时读取，不复制进仓库
+- 边界：只爆破 ZIP 传统加密（method 0 / 8 / 14，含数据描述符 bit3 条目）；WinZip AES（method 99）、strong encryption、加密中央目录、RAR、7z 会识别并提示外部工具（hashcat `-m 13600` / 外部 ARCHPR / bkcrack），不硬解；非 ASCII 口令按 UTF-8 编码（老工具本地编码如 GBK 扫不到）
+
 **Web 扫描（走本机 companion）**
 - 新顶层「Web 扫描」页，两个子页：目录扫描（dirsearch 式）与端口扫描；任务跑在 companion 里，页面轮询进度、随时可停
 - 目录扫描：目标 URL、字典三档（常用 = 内置 377 条 / 全部 = 运行时读本机 dirsearch 的 `db/dicc.txt` / 自定义 = 粘贴或上传 `.txt`）、附加后缀（给无后缀路径追加；字典里的 `%EXT%` 占位按 dirsearch 语义替换）、线程（默认 20）、超时（默认 5s）、软 404 基准过滤；结果列状态码 / 长度 / 耗时 / Location；404 与等于基准的软 404 不计
@@ -170,7 +182,8 @@
 - **只读**：分析过程不修改输入文件；修复是生成新副本。
 - **不上传**：分析全部在浏览器本地完成。
 - **Web 扫描要联网**：只有「Web 扫描」页会主动发包，而且必须启动 companion；网页本体仍是零网络。只对已授权的目标（CTF / 本地靶场）使用。
-- **不支持**：JPEG DCT 隐写（steghide/outguess/F5）、口令爆破、WebP 像素解码（TIFF 基线像素已支持）、GIF 帧按处置/透明规则合成（逐帧解码已支持）、超大文件（默认像素上限 6M，可调到 20M）。
+- **不支持**：JPEG DCT 隐写（steghide/outguess/F5）、ZIP 传统加密以外的口令爆破（WinZip AES / RAR / 7z；ZIP ZipCrypto 的字典 / 暴力 / 掩码已内置）、WebP 像素解码（TIFF 基线像素已支持）、GIF 帧按处置/透明规则合成（逐帧解码已支持）、超大文件（默认像素上限 6M，可调到 20M）。
+- **压缩包破解**：密码校验只支持 ZipCrypto（method 0/8/14）；伪加密、AES、RAR、7z 见「压缩包破解」章节。ZipCrypto 速度以实测为准（界面按实时速率显示 ETA）；字典大文件由 companion 按行截取，不会整文件读入 140MB 的 `dict.txt`。
 - 双图对比要求两张图尺寸完全一致；不一致只给提示，不自动裁剪。对比按 8-bit 通道计算，16-bit 图只看低字节。
 - 宽或高为 0 的图会被拒绝解码/跳过渲染，不会拖垮整批分析。
 - companion 是可选组件：不启动时 HTML 不会发起任何网络请求；启动后页面只会连接本机回环地址，token 必填。
@@ -214,6 +227,8 @@ python companion.py --fake-tools        # 没装外部工具时用假实现验�
 
 **Web 扫描**也用同一个 companion：在「Web 扫描」页填 URL / token 连接后即可扫描（与「外部工具」共用同一份 localStorage 连接参数）。扫描端点 `/api/scan/*` 走独立的任务线程，不占外部工具的 `run_lock`；最多同时跑 4 个扫描，最近 12 个任务留档。
 
+**压缩包破解**的本机 ARCHPR 字典也用同一个 companion（0.8.0）：`/api/wordlists` 列出 `ARCHPR/` 下白名单里的字典文件，`/api/wordlist?name=<id>&limit=<n>` 流式按行读取（默认 600000 行、上限 1,000,000）。字典目录默认找 `companion.py` 同级的 `../ARCHPR`，可用环境变量 `MDZ_ARCHPR_DIR` 指定；字典内容运行时读取、不落盘、不复制进仓库。未连 companion 时仍可粘贴 / 上传字典文件。
+
 安全边界：
 
 - 只允许监听回环地址；传 `0.0.0.0` 会拒绝启动。
@@ -243,7 +258,7 @@ python build.py
 # 发布版：不内联壁纸（仓库里的成品就是这个）
 python build.py --no-bg
 
-# 回归测试（单元向量 + 136 个 fixture + 真实样本 + fuzz + 修复 + 音频/pcap/条码 + 对比/报告/递归树）
+# 回归测试（单元向量 + 140 个 fixture + 真实样本 + fuzz + 修复 + 音频/pcap/条码 + 对比/报告/递归树 + ZipCrypto 口令破解）
 node tests/run.js
 
 # 浏览器自检（file://）
@@ -252,7 +267,7 @@ msedge --headless=new --dump-dom "file:///.../misc-dashouzi.html?selftest=1"
 # 浏览器冒烟（需要 Edge；验证自检、上传、位平面缩放、批量、双图对比、零尺寸、50 文件上限、Worker）
 node tests/cdp-smoke.js
 
-# 外部工具桥 + Web 扫描：单元 / HTTP / 真实 exiftool 测试
+# 外部工具桥 + Web 扫描 + 本机 ARCHPR 字典：单元 / HTTP / 真实 exiftool 测试
 python -m unittest tests.test_companion -v
 ```
 
@@ -279,6 +294,7 @@ src/50-formats.js   GIF/ICO/SVG/ZIP/TIFF/WebP/TGA/PSD/PCX
 src/52-carrier.js   字体 / SQLite 行 / Git / Java class / ELF / PE / LNK / OLE 审计
 src/53-pdf.js       PDF 结构审计
 src/55-archives.js  TAR / RAR / 7Z / bzip2 / ISO / MP4
+src/56-zipcrack.js  ZipCrypto 口令破解：候选空间（字典/暴力/掩码）、校验与确认、伪加密修复
 src/60-scan.js      位平面/LSB 扫描与打分、渲染
 src/62-audio.js     WAV/MP3/FLAC 审计、音频 LSB、Morse、DTMF、FFT 频谱
 src/64-pcap.js      pcap/pcapng、TCP 重组、DNS/HTTP/USB/ICMP
@@ -301,7 +317,8 @@ companion.py        可选的本地工具桥（stdlib，仅回环；外部工具
 
 ## 已知边界
 
-- JPEG DCT 隐写、ZIP/steghide 口令爆破、WebP 像素解码、GIF 帧合成规则仍不做（TIFF 基线像素已支持）；GIF/APNG 只到逐帧解码。
+- JPEG DCT 隐写、steghide 口令爆破、ZIP 传统加密以外的口令爆破（WinZip AES / RAR / 7z）、WebP 像素解码、GIF 帧合成规则仍不做（TIFF 基线像素已支持）；GIF/APNG 只到逐帧解码。
+- 压缩包破解仅覆盖 ZIP ZipCrypto；非 ASCII 口令按 UTF-8 编码；压缩方法限 0 / 8 / 14。
 - 双图对比要求同尺寸；不同尺寸只提示，不自动裁剪。
 - 批量最多 50 个文件，全部结果驻留内存。
 - 16-bit PNG 的 LSB 扫描按低字节/高字节拆成两个通道，报告里会显示 `R` / `Rhi`。
@@ -312,6 +329,8 @@ companion.py        可选的本地工具桥（stdlib，仅回环；外部工具
 - Crypto：RSA 不做 Coppersmith/LLL、加密 PEM、DSA/ECC；PRNG 恢复（LCG/MT19937）与哈希长度扩展未做。分解类攻击受迭代上限约束（rho ≤ 200000 步、p−1 B = 10000、Fermat ≤ 100000 步），超出会在尝试里明确标失败。
 
 ## 版本
+
+v1.5.0（2026-12-23）— 压缩包破解：新顶层「压缩包破解」页，纯浏览器 ZipCrypto 字典 / 暴力 / 掩码（多 Worker、进度与 ETA、停止、主线程回退）；字典四来源（上传/粘贴、内置弱口令、分析线索、本机 ARCHPR 字典经 companion 0.8.0 按行读取）；命中后解密提取并可继续分析；伪加密检测与一键修复；分析台加密 ZIP 发现带「去爆破」入口。Node 回归 661 项（140 fixture），companion 单测 36 项，浏览器自检 173 项，Edge CDP 冒烟（含真 Worker 与主线程回退）通过。
 
 v1.4.0（2026-12-23）— Web 扫描：新顶层「Web 扫描」页（目录扫描 + 端口扫描，走本机 companion 的 /api/scan/start|status|stop，带进度与停止）；字典三档（常用内置 / 全部读本机 dirsearch 字典 / 自定义粘贴或上传）；软 404 基准过滤、附加后缀、服务名与 banner。companion 单测 34 项，Node 回归 622 项，浏览器自检 167 项，Edge CDP 冒烟通过。
 

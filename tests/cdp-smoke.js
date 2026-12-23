@@ -742,7 +742,8 @@ function zeroBmp() {
       window.__xss = undefined;
       M.companionStatus = async (url, token) => {
         calls.status++;
-        return { ok: true, version: '0.7.0', tools: {}, actions: [], scan: { common_ports: [80], wordlists: { common: 10, full: { path: 'x/dicc.txt', count: 42 } } } };
+        return { ok: true, version: '0.7.0', tools: {}, actions: [], scan: { common_ports: [80], wordlists: { common: 10, full: { path: 'x/dicc.txt', count: 42 } } },
+          archive_wordlists: { available: true, dir: 'stub', files: [{ id: 'pinyin_all', name: 'pinyin_all.txt', label: '拼音全量（pinyin_all）', bytes: 1024 }] } };
       };
       M.companionScanStart = async (url, token, payload) => {
         calls.start.push({ url: url, token: token, payload: payload });
@@ -1108,6 +1109,114 @@ function zeroBmp() {
     }
     extra.batchScroll = { before: scrollBefore, ...scroll };
 
+    // ---- 压缩包破解（ZipCrypto）：去爆破入口 → 掩码 → 解密提取 → 继续分析 → 字典 / 停止 / 伪加密 ----
+    const zipFix = path.join(ROOT, 'tests', 'fixtures', 'zipcrypto_stored.zip');
+    await send('DOM.setFileInputFiles', { files: [zipFix], nodeId }, S);
+    if (!await waitFor(`document.querySelector('#fileinfo').textContent.includes('zipcrypto_stored.zip') && document.querySelector('#status').textContent.startsWith('完成：')`)) {
+      throw new Error('加密 ZIP 未完成分析：' + await ev(`document.querySelector('#status').textContent`));
+    }
+    const crackBtn = await ev(`(() => { const b = document.querySelector('[data-crack-entry]'); if (!b) return false; b.click(); return true; })()`);
+    if (!crackBtn) throw new Error('加密 ZIP 发现里没有「去爆破」按钮');
+    if (!await waitFor(`getComputedStyle(document.querySelector('#pane-crack')).display !== 'none' && document.querySelector('#crack-file-note').textContent.includes('zipcrypto_stored.zip') && !document.querySelector('#crack-run').disabled`)) {
+      throw new Error('去爆破未载入破解页：' + await ev(`document.querySelector('#crack-file-note').textContent + ' / ' + document.querySelector('#crack-archive-note').textContent`));
+    }
+    extra.crackLoaded = await ev(`({ entry: document.querySelector('#crack-entry').value, note: document.querySelector('#crack-archive-note').textContent, pvHidden: getComputedStyle(document.querySelector('#pv')).display === 'none' })`);
+    await ev(`(() => {
+      document.querySelector('#crack-mode-mask').click();
+      const mi = document.querySelector('#crack-mask-input');
+      mi.value = '?d?d?d?d'; mi.dispatchEvent(new Event('input'));
+    })()`);
+    if (!await waitFor(`document.querySelector('#crack-mask-note').textContent.includes('10,000')`)) {
+      throw new Error('掩码预计候选数异常：' + await ev(`document.querySelector('#crack-mask-note').textContent`));
+    }
+    await ev(`document.querySelector('#crack-run').click()`);
+    if (!await waitFor(`document.querySelector('#crack-results [data-crack-pw]') && document.querySelector('#crack-results [data-crack-pw]').textContent === '1234'`, 20000)) {
+      throw new Error('掩码爆破未找到 1234：' + await ev(`document.querySelector('#crack-status').textContent + ' / ' + document.querySelector('#crack-results').textContent`));
+    }
+    const crackMask = await ev(`({ diag: (window.MDZ_DIAG || {}).crack || 'none', status: document.querySelector('#crack-status').textContent, stopDisabled: document.querySelector('#crack-stop').disabled, runEnabled: !document.querySelector('#crack-run').disabled })`);
+    if (crackMask.diag !== 'on' || crackMask.stopDisabled !== true || crackMask.runEnabled !== true) throw new Error('掩码爆破状态异常：' + JSON.stringify(crackMask));
+    extra.crackMask = crackMask;
+    await ev(`document.querySelector('[data-crack-act="decrypt"]').click()`);
+    if (!await waitFor(`document.querySelectorAll('#crack-decrypted .webrow').length >= 1 && document.querySelector('#crack-decrypted').textContent.includes('flag.txt')`)) {
+      throw new Error('解密提取失败：' + await ev(`document.querySelector('#crack-decrypted').textContent`));
+    }
+    await ev(`document.querySelector('[data-crack-act="an"]').click()`);
+    if (!await waitFor(`document.querySelector('#fileinfo').textContent.includes('flag.txt') && document.querySelector('#status').textContent.startsWith('完成：') && document.querySelector('#result').textContent.includes('flag{zipcrypto_stored}')`, 15000)) {
+      throw new Error('解密后的条目未进入分析台或未解出 flag：' + await ev(`document.querySelector('#fileinfo').textContent + ' / ' + document.querySelector('#status').textContent`));
+    }
+    extra.crackDecrypt = true;
+    await ev(`document.querySelector('#viewtabs [data-view="crack"]').click()`);
+    const crackFileNode = await send('DOM.querySelector', { nodeId: root.nodeId, selector: '#crack-file' }, S);
+    await send('DOM.setFileInputFiles', { files: [zipFix], nodeId: crackFileNode.nodeId }, S);
+    if (!await waitFor(`document.querySelector('#crack-file-note').textContent.includes('zipcrypto_stored.zip') && !document.querySelector('#crack-run').disabled`)) {
+      throw new Error('破解页重新载入 ZIP 失败');
+    }
+    await ev(`(() => {
+      document.querySelector('#crack-mode-dict').click();
+      const dt = document.querySelector('#crack-dict-text');
+      dt.value = 'nope\\n1234\\nalso-nope'; dt.dispatchEvent(new Event('input'));
+      document.querySelector('#crack-run').click();
+    })()`);
+    if (!await waitFor(`document.querySelector('#crack-results [data-crack-pw]') && document.querySelector('#crack-results [data-crack-pw]').textContent === '1234'`, 15000)) {
+      throw new Error('字典爆破未找到 1234：' + await ev(`document.querySelector('#crack-status').textContent`));
+    }
+    const crackDictUi = await ev(`(() => {
+      document.querySelector('#crack-dict-builtin').click();
+      return { filled: document.querySelector('#crack-dict-text').value.includes('123456') };
+    })()`);
+    if (!crackDictUi.filled) throw new Error('内置弱口令未填入字典');
+    extra.crackDict = crackDictUi;
+    // 本机 ARCHPR 字典（桩 companion 下拉 + 桩字典型客户端）
+    const crackLocal = await ev(`(async () => {
+      const sel = document.querySelector('#crack-dict-local');
+      const hasOpt = sel.value === 'pinyin_all' && sel.textContent.includes('拼音全量');
+      const orig = window.MDZ.companionWordlist;
+      window.MDZ.companionWordlist = async (url, token, name, limit) => {
+        if (name !== 'pinyin_all' || limit !== 600000) throw new Error('参数不对');
+        return { ok: true, name: 'pinyin_all.txt', lines: ['woaini', '1234'], truncated: true };
+      };
+      try {
+        document.querySelector('#crack-dict-local-load').click();
+        for (let i = 0; i < 100; i++) {
+          if (document.querySelector('#crack-dict-note').textContent.includes('pinyin_all.txt')) break;
+          await new Promise(r => setTimeout(r, 30));
+        }
+        return { hasOpt, note: document.querySelector('#crack-dict-note').textContent, clearShown: !document.querySelector('#crack-dict-clear-cache').hidden };
+      } finally {
+        window.MDZ.companionWordlist = orig;
+      }
+    })()`);
+    if (!crackLocal.hasOpt || !crackLocal.note.includes('pinyin_all.txt') || !crackLocal.note.includes('2 条') || !crackLocal.clearShown) {
+      throw new Error('本机 ARCHPR 字典 UI 异常：' + JSON.stringify(crackLocal));
+    }
+    extra.crackLocal = crackLocal;
+    await ev(`(() => {
+      document.querySelector('#crack-mode-mask').click();
+      const mi = document.querySelector('#crack-mask-input');
+      mi.value = '?l?l?l?l?l?l'; mi.dispatchEvent(new Event('input'));
+      document.querySelector('#crack-run').click();
+    })()`);
+    if (!await waitFor(`document.querySelector('#crack-status').textContent.includes('已尝试')`, 10000)) throw new Error('大掩码未开始');
+    await ev(`document.querySelector('#crack-stop').click()`);
+    if (!await waitFor(`document.querySelector('#crack-status').textContent.includes('已停止') && !document.querySelector('#crack-run').disabled && document.querySelector('#crack-stop').disabled`)) {
+      throw new Error('停止破解异常：' + await ev(`document.querySelector('#crack-status').textContent`));
+    }
+    extra.crackStop = true;
+    const pseudoFixFile = path.join(ROOT, 'tests', 'fixtures', 'zip_pseudo.zip');
+    await send('DOM.setFileInputFiles', { files: [pseudoFixFile], nodeId }, S);
+    if (!await waitFor(`document.querySelector('#fileinfo').textContent.includes('zip_pseudo.zip') && document.querySelector('#status').textContent.startsWith('完成：')`)) {
+      throw new Error('伪加密 ZIP 未完成分析');
+    }
+    await ev(`document.querySelector('#viewtabs [data-view="crack"]').click()`);
+    await ev(`document.querySelector('#crack-use-current').click()`);
+    if (!await waitFor(`!document.querySelector('#crack-pseudo-bar').hidden`)) throw new Error('破解页未提示伪加密');
+    await ev(`document.querySelector('#crack-pseudo-fix').click()`);
+    if (!await waitFor(`document.querySelector('#fileinfo').textContent.includes('-pseudo.zip') && document.querySelector('#status').textContent.startsWith('完成：') && document.querySelector('#result').textContent.includes('flag{zip_pseudo}')`, 15000)) {
+      throw new Error('伪加密一键修复未分析出 flag：' + await ev(`document.querySelector('#status').textContent`));
+    }
+    extra.crackPseudo = true;
+    await ev(`document.querySelector('#viewtabs [data-view="analysis"]').click()`);
+
     // Worker 异步建不起来（启动失败）时，在飞的任务要用主线程补跑，不能整批失败。
     await send('Page.navigate', { url: PAGE }, S);
     if (!await waitFor(`document.querySelector('#selftest') && document.querySelector('#selftest').textContent.includes('自检')`)) {
@@ -1170,6 +1279,23 @@ function zeroBmp() {
       throw new Error('Worker 不可用时 Crypto 没有回退主线程：' + await ev(`document.querySelector('#rsa-note').textContent`));
     }
     extra.workerFallbackCrypto = true;
+    // Worker 不可用时压缩包破解走主线程回退
+    await ev(`(() => { window.Worker = undefined; document.querySelector('#viewtabs [data-view="crack"]').click(); })()`);
+    const crackNode2 = await send('DOM.querySelector', { nodeId: (await send('DOM.getDocument', {}, S)).root.nodeId, selector: '#crack-file' }, S);
+    await send('DOM.setFileInputFiles', { files: [path.join(ROOT, 'tests', 'fixtures', 'zipcrypto_desc.zip')], nodeId: crackNode2.nodeId }, S);
+    if (!await waitFor(`document.querySelector('#crack-file-note').textContent.includes('zipcrypto_desc.zip') && !document.querySelector('#crack-run').disabled`)) {
+      throw new Error('回退测试未载入 ZIP');
+    }
+    await ev(`(() => {
+      document.querySelector('#crack-mode-mask').click();
+      const mi = document.querySelector('#crack-mask-input'); mi.value = '?d'; mi.dispatchEvent(new Event('input'));
+      document.querySelector('#crack-run').click();
+    })()`);
+    if (!await waitFor(`document.querySelector('#crack-results [data-crack-pw]') && document.querySelector('#crack-results [data-crack-pw]').textContent === '9'`, 15000)) {
+      throw new Error('Worker 不可用时压缩包破解未回退主线程：' + await ev(`document.querySelector('#crack-status').textContent`));
+    }
+    extra.workerFallbackCrack = await ev(`({ crack: (window.MDZ_DIAG || {}).crack || 'none', status: document.querySelector('#crack-status').textContent })`);
+    if (extra.workerFallbackCrack.crack !== 'off') throw new Error('压缩包破解未走主线程回退');
     await ev(`document.querySelector('#viewtabs [data-view="analysis"]').click()`);
 
     console.log('PASS cdp-smoke:', JSON.stringify(Object.assign({}, diag, { selftest: diagSelf, zoom, batch: bd, active, diff: diffDiag, diffMode, zero: zd, cap: cd, media, extra })));
