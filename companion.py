@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import base64
 import hmac
+import io
 import ipaddress
 import json
 import lzma
@@ -23,6 +24,7 @@ import os
 import platform
 import secrets
 import queue
+import re
 import shlex
 import shutil
 import signal
@@ -1046,33 +1048,64 @@ def full_wordlist_info() -> dict:
     return {"path": key, "count": count}
 
 
+_PORT_TOKEN = re.compile(r"[0-9]+")
+_DIGITS = re.compile(r"[0-9]+")
+
+
 def parse_port_spec(spec: str) -> list[int]:
     out: set[int] = set()
-    for raw in str(spec).replace(" ", ",").split(","):
+    text = re.sub(r"\s*-\s*", "-", str(spec or ""))
+    for raw in re.split(r"[,\s]+", text):
         raw = raw.strip()
         if not raw:
             continue
-        try:
-            if "-" in raw:
-                a_s, b_s = raw.split("-", 1)
-                a, b = int(a_s), int(b_s)
-                if a > b:
-                    a, b = b, a
-                if a < 1 or b > 65535:
-                    raise ValueError
-                out.update(range(a, b + 1))
-            else:
-                p = int(raw)
-                if p < 1 or p > 65535:
-                    raise ValueError
-                out.add(p)
-        except ValueError:
-            raise CompanionError(f"端口格式不对：{raw}（示例 80,443,8000-8100）")
+        bad = CompanionError(f"端口格式不对：{raw}（示例 80,443,8000-8100）")
+        if "-" in raw:
+            a_s, b_s = raw.split("-", 1)
+            if not _PORT_TOKEN.fullmatch(a_s) or not _PORT_TOKEN.fullmatch(b_s):
+                raise bad
+            a, b = int(a_s), int(b_s)
+            if a > b:
+                a, b = b, a
+            if a < 1 or b > 65535:
+                raise bad
+            out.update(range(a, b + 1))
+        else:
+            if not _PORT_TOKEN.fullmatch(raw):
+                raise bad
+            p = int(raw)
+            if p < 1 or p > 65535:
+                raise bad
+            out.add(p)
     if not out:
         raise CompanionError("请填写要扫描的端口")
     if len(out) > 65535:
         raise CompanionError("端口太多")
     return sorted(out)
+
+
+def _scan_int(params: dict, key: str, default: int, lo: int, hi: int) -> int:
+    v = params.get(key)
+    if v is None or v == "":
+        return default
+    try:
+        n = int(v)
+    except (TypeError, ValueError):
+        return default
+    return max(lo, min(hi, n))
+
+
+def _scan_float(params: dict, key: str, default: float, lo: float, hi: float) -> float:
+    v = params.get(key)
+    if v is None or v == "":
+        return default
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return default
+    if f != f or f in (float("inf"), float("-inf")):
+        return default
+    return max(lo, min(hi, f))
 
 
 def resolve_scan_ports(params: dict) -> list[int]:
@@ -1093,16 +1126,21 @@ def _svc_name(port: int) -> str:
         return ""
 
 
+SCAN_RESULT_CAP = 5000
+
+
 class ScanJob:
-    def __init__(self, kind: str, params: dict):
+    def __init__(self, kind: str, params: dict, prepared: dict | None = None):
         self.id = secrets.token_hex(8)
         self.kind = kind
         self.params = params
+        self.prepared = prepared or {}
         self.state = "running"     # running | done | stopped | error
         self.error: str | None = None
         self.cancel = threading.Event()
         self.lock = threading.Lock()
         self.results: list[dict] = []
+        self.hits = 0
         self.done = 0
         self.total = 0
         self.extra: dict = {}
@@ -1111,23 +1149,29 @@ class ScanJob:
 
     def add_result(self, item: dict) -> None:
         with self.lock:
-            self.results.append(item)
+            self.hits += 1
+            if len(self.results) < SCAN_RESULT_CAP:
+                self.results.append(item)
 
     def snapshot(self) -> dict:
         with self.lock:
             return {
                 "ok": True, "id": self.id, "kind": self.kind, "state": self.state,
                 "error": self.error, "done": self.done, "total": self.total,
-                "results": list(self.results), "extra": dict(self.extra),
+                "results": list(self.results), "hits": self.hits,
+                "truncated": self.hits > len(self.results),
+                "extra": dict(self.extra),
                 "elapsed_ms": int(((self.t1 or time.time()) - self.t0) * 1000),
             }
 
 
-def _scan_port(job: ScanJob, family, addr: str, port: int, timeout: float) -> None:
-    s = socket.socket(family, socket.SOCK_STREAM)
+def _scan_port(job: ScanJob, family, sockaddr, port: int, timeout: float) -> None:
+    dest = (sockaddr[0], port) + tuple(sockaddr[2:])
+    s = None
     try:
+        s = socket.socket(family, socket.SOCK_STREAM)
         s.settimeout(timeout)
-        rc = s.connect_ex((addr, port))
+        rc = s.connect_ex(dest)
         if rc == 0:
             banner = ""
             try:
@@ -1139,13 +1183,12 @@ def _scan_port(job: ScanJob, family, addr: str, port: int, timeout: float) -> No
             except OSError:
                 pass
             job.add_result({"port": port, "service": _svc_name(port), "banner": banner})
-    except OSError:
-        pass
     finally:
-        try:
-            s.close()
-        except OSError:
-            pass
+        if s is not None:
+            try:
+                s.close()
+            except OSError:
+                pass
 
 
 def run_port_job(job: ScanJob) -> None:
@@ -1154,21 +1197,16 @@ def run_port_job(job: ScanJob) -> None:
     if not host:
         raise CompanionError("请填写主机")
     ports = resolve_scan_ports(params)
-    try:
-        threads = max(1, min(500, int(params.get("threads") or 200)))
-    except (TypeError, ValueError):
-        threads = 200
-    try:
-        timeout = max(0.1, min(10.0, float(params.get("timeout") or 1.0)))
-    except (TypeError, ValueError):
-        timeout = 1.0
+    threads = _scan_int(params, "threads", 200, 1, 500)
+    timeout = _scan_float(params, "timeout", 1.0, 0.1, 10.0)
     try:
         infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
     except OSError as e:
         raise CompanionError(f"解析主机失败：{host}（{e}）")
     infos.sort(key=lambda i: 0 if i[0] == socket.AF_INET else 1)
     family = infos[0][0]
-    addr = infos[0][4][0]
+    sockaddr = infos[0][4]
+    addr = sockaddr[0]
     with job.lock:
         job.extra["address"] = addr
         job.total = len(ports)
@@ -1183,15 +1221,26 @@ def run_port_job(job: ScanJob) -> None:
             except queue.Empty:
                 return
             try:
-                _scan_port(job, family, addr, p, timeout)
+                _scan_port(job, family, sockaddr, p, timeout)
+            except Exception:  # noqa: BLE001
+                with job.lock:
+                    job.extra["errors"] = job.extra.get("errors", 0) + 1
             finally:
                 with job.lock:
                     job.done += 1
 
     ws = [threading.Thread(target=worker, daemon=True) for _ in range(min(threads, len(ports)))]
-    for t in ws:
-        t.start()
-    for t in ws:
+    started = []
+    try:
+        for t in ws:
+            t.start()
+            started.append(t)
+    except Exception as e:  # noqa: BLE001
+        job.cancel.set()
+        for t in started:
+            t.join()
+        raise CompanionError(f"启动扫描线程失败：{e}")
+    for t in started:
         t.join()
     with job.lock:
         job.results.sort(key=lambda r: r["port"])
@@ -1212,110 +1261,198 @@ def _normalize_target(url: str) -> str:
         raise CompanionError("请填写目标 URL")
     if "://" not in u:
         u = "http://" + u
-    parsed = urlparse(u)
+    try:
+        parsed = urlparse(u)
+    except ValueError:
+        raise CompanionError("目标 URL 格式不对")
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         raise CompanionError("目标 URL 需要是 http:// 或 https:// 地址")
-    return u.rstrip("/")
+    if parsed.username is not None or parsed.password is not None:
+        raise CompanionError("目标 URL 不要带用户名或密码")
+    if parsed.query or parsed.fragment:
+        raise CompanionError("目标 URL 不要带 ? 查询串或 # 片段（只填到目录，如 http://host:8080/）")
+    try:
+        port = parsed.port
+    except ValueError:
+        raise CompanionError("目标 URL 的端口无效")
+    if port is not None and not (1 <= port <= 65535):
+        raise CompanionError("目标 URL 的端口无效")
+    if not parsed.hostname:
+        raise CompanionError("目标 URL 缺少主机名")
+    path = quote(parsed.path or "", safe="/%:@!$&'()*+,;=-._~")
+    return f"{parsed.scheme}://{parsed.netloc}{path}".rstrip("/")
+
+
+_CUSTOM_DICT_MAX_CHARS = 8 * 1024 * 1024
+_MAX_WORDS = 200000
+_MAX_EXTS = 50
+
+
+def _split_word_tail(w: str) -> tuple[str, str]:
+    cut = len(w)
+    for ch in ("?", "#"):
+        i = w.find(ch)
+        if 0 <= i < cut:
+            cut = i
+    return w[:cut], w[cut:]
 
 
 def _scan_dir_words(params: dict) -> tuple[list[str], str]:
     which = str(params.get("dict") or "common")
     if which == "custom":
         text = str(params.get("customDict") or "")
-        words = [w.strip() for w in text.splitlines() if w.strip() and not w.strip().startswith("#")]
+        if len(text) > _CUSTOM_DICT_MAX_CHARS:
+            raise CompanionError("自定义字典太大（超过 8MB），请精简到 200000 条以内")
+        raw_words: list[str] = []
+        for line in io.StringIO(text):
+            w = line.strip()
+            if w and not w.startswith("#"):
+                raw_words.append(w)
+                if len(raw_words) > _MAX_WORDS:
+                    raise CompanionError("字典太大（超过 200000 条），请精简")
         label = "自定义字典"
     elif which == "full":
         path = find_full_wordlist()
         if path is None:
             raise CompanionError("没找到本机 dirsearch 字典（db/dicc.txt）—— 安装 dirsearch，或改用自定义字典")
-        words = read_wordlist_lines(path)
+        raw_words = read_wordlist_lines(path, limit=_MAX_WORDS)
         label = f"dirsearch 字典（{path.name}）"
     else:
-        words = common_wordlist()
+        raw_words = common_wordlist()
         label = "常用字典"
+    words: list[str] = []
+    seen: set[str] = set()
+    for w in raw_words:
+        key = w.lstrip("/")
+        if key and key not in seen:
+            seen.add(key)
+            words.append(w)
     if not words:
         raise CompanionError("字典为空：每行填一条路径")
     exts: list[str] = []
-    for e in str(params.get("extensions") or "").replace(" ", ",").split(","):
+    for e in re.split(r"[\s,]+", str(params.get("extensions") or "")):
         e = e.strip()
         if not e:
             continue
         if not e.startswith("."):
             e = "." + e
+        if len(e) > 20:
+            raise CompanionError(f"附加后缀太长：{e[:20]}…")
         if e not in exts:
             exts.append(e)
+            if len(exts) > _MAX_EXTS:
+                raise CompanionError(f"附加后缀太多（最多 {_MAX_EXTS} 个）")
     if exts:
-        seen = set(words)
-        for w in list(words):
-            if w.endswith("/") or "." in w.rsplit("/", 1)[-1]:
+        out: list[str] = []
+        for w in words:
+            if "%EXT%" in w:
+                # dirsearch 的 %EXT% 占位：扩展名不带点替换；无扩展名时整行跳过（与 dirsearch 一致）
+                for e in exts:
+                    nw = w.replace("%EXT%", e[1:])
+                    if nw not in seen:
+                        seen.add(nw)
+                        out.append(nw)
+                    if len(words) + len(out) > _MAX_WORDS:
+                        raise CompanionError("字典太大（展开后超过 200000 条），请精简")
+                continue
+            path, tail = _split_word_tail(w)
+            last = path.rsplit("/", 1)[-1]
+            if path.endswith("/") or not last or "." in last:
                 continue
             for e in exts:
-                if w.lower().endswith(e.lower()):
+                if last.lower().endswith(e.lower()):
                     continue
-                nw = w + e
+                nw = path + e + tail
                 if nw not in seen:
                     seen.add(nw)
-                    words.append(nw)
-    if len(words) > 200000:
+                    out.append(nw)
+                if len(words) + len(out) > _MAX_WORDS:
+                    raise CompanionError("字典太大（展开后超过 200000 条），请精简")
+        words = words + out
+    else:
+        words = [w for w in words if "%EXT%" not in w]
+    if not words:
+        raise CompanionError("字典为空：每行填一条路径")
+    if len(words) > _MAX_WORDS:
         raise CompanionError("字典太大（展开后超过 200000 条），请精简")
     return words, label
 
 
-def _dir_fetch(opener, url: str, timeout: float, cookie: str) -> tuple[int, int, str]:
+def _dir_fetch(opener, url: str, timeout: float, cookie: str, want_size: bool = False) -> tuple[int, int, str, bool]:
+    """返回 (status, size, location, exact)。exact=False 表示无 Content-Length 且响应体超过读取上限。"""
     headers = {"User-Agent": _SCAN_UA, "Accept": "*/*", "Connection": "close"}
     if cookie:
         headers["Cookie"] = cookie
     req = urllib.request.Request(url, headers=headers, method="GET")
-    body = b""
+    resp = None
     try:
         resp = opener.open(req, timeout=timeout)
-        try:
-            body = resp.read(_DIR_READ_CAP)
-        finally:
-            resp.close()
         code = resp.status
         hdrs = resp.headers
     except urllib.error.HTTPError as e:
+        resp = e
         code = e.code
         hdrs = e.headers
-        try:
-            body = e.read(_DIR_READ_CAP)
-        except Exception:  # noqa: BLE001
-            body = b""
-        finally:
+    try:
+        location = (hdrs.get("Location") if hdrs else "") or ""
+        cl = hdrs.get("Content-Length") if hdrs else None
+        cl_s = cl.strip() if cl else ""
+        if cl_s and _DIGITS.fullmatch(cl_s):
+            size = int(cl_s)
+            exact = True
+        elif code == 404 and not want_size:
+            size = 0
+            exact = False
+        else:
+            cap = _DIR_READ_CAP
+            body_len = 0
+            while body_len <= cap:
+                chunk = resp.read(cap + 1 - body_len)
+                if not chunk:
+                    break
+                body_len += len(chunk)
+            if body_len > cap:
+                size = cap
+                exact = False
+            else:
+                size = body_len
+                exact = True
+        return code, size, location, exact
+    finally:
+        if resp is not None:
             try:
-                e.close()
+                resp.close()
             except Exception:  # noqa: BLE001
                 pass
-    size = len(body)
-    cl = hdrs.get("Content-Length") if hdrs else None
-    if cl and cl.strip().isdigit():
-        size = int(cl.strip())
-    location = (hdrs.get("Location") if hdrs else "") or ""
-    return code, size, location
 
 
 def run_dir_job(job: ScanJob) -> None:
     params = job.params
-    base = _normalize_target(params.get("url"))
-    words, dict_label = _scan_dir_words(params)
-    try:
-        threads = max(1, min(64, int(params.get("threads") or 20)))
-    except (TypeError, ValueError):
-        threads = 20
-    try:
-        timeout = max(0.5, min(30.0, float(params.get("timeout") or 5)))
-    except (TypeError, ValueError):
-        timeout = 5.0
+    prepared = job.prepared or {}
+    if prepared.get("words") is not None:
+        base = prepared["base"]
+        words = prepared["words"]
+        dict_label = prepared["label"]
+    else:
+        base = _normalize_target(params.get("url"))
+        words, dict_label = _scan_dir_words(params)
+    threads = _scan_int(params, "threads", 20, 1, 64)
+    timeout = _scan_float(params, "timeout", 5.0, 0.5, 30.0)
     filter_soft = params.get("filterSoft404", True) is not False
     cookie = str(params.get("cookie") or "").strip()
     ctx = ssl._create_unverified_context()
-    opener = urllib.request.build_opener(_NoRedirect(), urllib.request.HTTPSHandler(context=ctx))
+    # 必须显式给 ProxyHandler({})：否则 urllib 会套用环境变量/注册表代理，
+    # 代理没开时（本机 HTTP_PROXY 指向 127.0.0.1:7897）外部目标的扫描会全部「连不上」。
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        _NoRedirect(),
+        urllib.request.HTTPSHandler(context=ctx),
+    )
 
     # 软 404 基准：先探一个不存在的随机路径
     probe = base + "/mdz-" + secrets.token_hex(6) + ".txt"
     try:
-        base_code, base_len, _ = _dir_fetch(opener, probe, timeout, cookie)
+        base_code, base_len, _, base_exact = _dir_fetch(opener, probe, timeout, cookie, want_size=True)
     except Exception as e:  # noqa: BLE001
         raise CompanionError(f"目标连不上：{base}（{e}）")
     with job.lock:
@@ -1338,27 +1475,41 @@ def run_dir_job(job: ScanJob) -> None:
                 url = base + "/" + quote(w.lstrip("/"), safe="/%?=&~+:@!$'()*;,.-_")
                 t0 = time.time()
                 try:
-                    code, size, loc = _dir_fetch(opener, url, timeout, cookie)
+                    code, size, loc, exact = _dir_fetch(opener, url, timeout, cookie)
                 except Exception:  # noqa: BLE001
                     with job.lock:
                         job.extra["errors"] = job.extra.get("errors", 0) + 1
                     continue
                 if code == 404:
                     continue
-                if filter_soft and code == base_code and size == base_len:
+                if filter_soft and code == base_code and exact and base_exact and size == base_len:
                     continue
-                job.add_result({
+                item = {
                     "path": "/" + w.lstrip("/"), "code": code, "size": size,
                     "ms": int((time.time() - t0) * 1000), "location": loc,
-                })
+                }
+                if not exact:
+                    item["truncated"] = True
+                job.add_result(item)
+            except Exception:  # noqa: BLE001
+                with job.lock:
+                    job.extra["errors"] = job.extra.get("errors", 0) + 1
             finally:
                 with job.lock:
                     job.done += 1
 
     ws = [threading.Thread(target=worker, daemon=True) for _ in range(min(threads, len(words)))]
-    for t in ws:
-        t.start()
-    for t in ws:
+    started = []
+    try:
+        for t in ws:
+            t.start()
+            started.append(t)
+    except Exception as e:  # noqa: BLE001
+        job.cancel.set()
+        for t in started:
+            t.join()
+        raise CompanionError(f"启动扫描线程失败：{e}")
+    for t in started:
         t.join()
     with job.lock:
         job.results.sort(key=lambda r: (r["code"], r["path"]))
@@ -1372,7 +1523,15 @@ def _run_scan_job(job: ScanJob) -> None:
             run_dir_job(job)
         else:
             raise CompanionError("未知扫描类型")
-        job.state = "stopped" if job.cancel.is_set() else "done"
+        with job.lock:
+            done, total = job.done, job.total
+        if job.cancel.is_set():
+            job.state = "stopped"
+        elif done < total:
+            job.state = "error"
+            job.error = f"扫描未完成（{done}/{total}）"
+        else:
+            job.state = "done"
     except CompanionError as e:
         job.state = "error"
         job.error = e.message
@@ -1380,6 +1539,7 @@ def _run_scan_job(job: ScanJob) -> None:
         job.state = "error"
         job.error = f"扫描失败：{e}"
     finally:
+        job.prepared = {}
         job.t1 = time.time()
 
 
@@ -1497,26 +1657,39 @@ class Handler(BaseHTTPRequestHandler):
         params = payload.get("params") or {}
         if not isinstance(params, dict):
             raise CompanionError("params 必须是对象")
-        # 提前校验：明显错误立刻返回给前端
-        if kind == "port":
-            if not str(params.get("host") or "").strip():
-                raise CompanionError("请填写主机")
-            resolve_scan_ports(params)
-        else:
-            _normalize_target(params.get("url"))
-            _scan_dir_words(params)
+        # 槽位满时先拒，别让解析大字典白跑一遍
         with self.server.scan_lock:
             running = sum(1 for j in self.server.scan_jobs.values() if j.state == "running")
             if running >= 4:
                 raise CompanionError("已有 4 个扫描在跑，先等它们结束或停掉", 429)
-            job = ScanJob(kind, params)
+        prepared: dict | None = None
+        if kind == "port":
+            if not str(params.get("host") or "").strip():
+                raise CompanionError("请填写主机")
+            resolve_scan_ports(params)
+            keep = ("host", "preset", "ports", "threads", "timeout")
+        else:
+            base = _normalize_target(params.get("url"))
+            words, label = _scan_dir_words(params)
+            prepared = {"base": base, "words": words, "label": label}
+            keep = ("url", "dict", "extensions", "cookie", "threads", "timeout", "filterSoft404")
+        job = ScanJob(kind, {k: params[k] for k in keep if k in params}, prepared=prepared)
+        with self.server.scan_lock:
+            running = sum(1 for j in self.server.scan_jobs.values() if j.state == "running")
+            if running >= 4:
+                raise CompanionError("已有 4 个扫描在跑，先等它们结束或停掉", 429)
             self.server.scan_jobs[job.id] = job
             if len(self.server.scan_jobs) > 12:
                 old = sorted((j for j in self.server.scan_jobs.values() if j.state != "running"),
                              key=lambda j: j.t0)
                 for j in old[: len(self.server.scan_jobs) - 12]:
                     self.server.scan_jobs.pop(j.id, None)
-        threading.Thread(target=_run_scan_job, args=(job,), daemon=True).start()
+        try:
+            threading.Thread(target=_run_scan_job, args=(job,), daemon=True).start()
+        except Exception as e:  # noqa: BLE001
+            with self.server.scan_lock:
+                self.server.scan_jobs.pop(job.id, None)
+            raise CompanionError(f"无法启动扫描线程：{e}", 500)
         return {"ok": True, "id": job.id, "kind": kind}
 
     def _scan_stop(self, payload: dict) -> dict:

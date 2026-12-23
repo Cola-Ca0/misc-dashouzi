@@ -58,6 +58,23 @@
 
   if (state.companion.token) startHeartbeat();
 
+  // 分析台与 Web 扫描两处 UI 共用 state.companion：任何一边改了连接参数/状态，
+  // 都要刷新另一边的输入框与状态，避免陈旧 DOM 反向覆盖共享 state。
+  let webSync = null; // 由 bindWeb 注册：按 state 刷新 Web 侧输入框与连接状态
+  function mirrorCompanionInputs() {
+    const aUrl = $('#cp-url'), aTok = $('#cp-token');
+    if (aUrl) aUrl.value = state.companion.url || '';
+    if (aTok) aTok.value = state.companion.token || '';
+  }
+  function mirrorCompanionToAnalysis() {
+    mirrorCompanionInputs();
+    if ($('#cp-body')) paintCompanion(renderSeq);
+  }
+  function syncCompanionUI() {
+    mirrorCompanionToAnalysis();
+    if (webSync) webSync();
+  }
+
   const MAX_BATCH = 50;
   const MAX_BRANCHES = 16, MAX_BRANCH_DEPTH = 8, MAX_BRANCH_INPUT = 32 * 1024 * 1024;
   const BRANCH_CACHE_BYTES = 96 * 1024 * 1024;
@@ -1845,11 +1862,13 @@
         c.last = null;
         c.error = '';
         paintCompanion(gen);
+        if (webSync) webSync();
         return;
       } catch (e) {
         if (i === 5) {
           c.error = '自动连接失败（companion 可能还没启动）：' + String(e && e.message || e);
           paintCompanion(gen);
+          if (webSync) webSync();
           return;
         }
         await new Promise(r => setTimeout(r, 500));
@@ -1861,8 +1880,8 @@
     const connect = $('#cp-connect');
     if (!connect) return;
     const urlEl = $('#cp-url'), tokenEl = $('#cp-token');
-    if (urlEl) urlEl.addEventListener('input', () => { state.companion.url = urlEl.value; saveCompanionPrefs(); });
-    if (tokenEl) tokenEl.addEventListener('input', () => { state.companion.token = tokenEl.value; saveCompanionPrefs(); });
+    if (urlEl) urlEl.addEventListener('input', () => { state.companion.url = urlEl.value; saveCompanionPrefs(); if (webSync) webSync(); });
+    if (tokenEl) tokenEl.addEventListener('input', () => { state.companion.token = tokenEl.value; saveCompanionPrefs(); if (webSync) webSync(); });
     connect.addEventListener('click', async () => {
       if (gen !== renderSeq || state.companion.busy) return;
       const c = state.companion;
@@ -1883,6 +1902,7 @@
         c.error = String(e && e.message || e);
       } finally {
         if (gen === renderSeq) paintCompanion(gen);
+        if (webSync) webSync();
       }
     });
     const disc = $('#cp-disconnect');
@@ -1892,6 +1912,7 @@
       state.companion.last = null;
       state.companion.error = '';
       paintCompanion(gen);
+      if (webSync) webSync();
     });
     bindCompanionBody(gen);
     if (pendingAutoConnect) { pendingAutoConnect = false; autoConnect(gen); }
@@ -3105,8 +3126,9 @@
         renderAbout();
       } else if (view === 'web') {
         if (webOnShow) webOnShow();
-      } else if (view === 'analysis' && state.result) {
-        pvShowResult(state.result);
+      } else if (view === 'analysis') {
+        if (state.result) pvShowResult(state.result);
+        mirrorCompanionToAnalysis();
       }
     }));
     const pvToggle = $('#pv-toggle');
@@ -3631,8 +3653,8 @@
     const noteSet = (el, text, bad) => { if (!el) return; el.textContent = text || ''; el.style.color = bad ? 'var(--danger)' : ''; };
     cpUrl.value = state.companion.url || '';
     cpToken.value = state.companion.token || '';
-    cpUrl.addEventListener('input', () => { state.companion.url = cpUrl.value; saveCompanionPrefs(); });
-    cpToken.addEventListener('input', () => { state.companion.token = cpToken.value.trim(); saveCompanionPrefs(); });
+    cpUrl.addEventListener('input', () => { state.companion.url = cpUrl.value; saveCompanionPrefs(); mirrorCompanionInputs(); });
+    cpToken.addEventListener('input', () => { state.companion.token = cpToken.value.trim(); saveCompanionPrefs(); mirrorCompanionInputs(); });
 
     function paintCp() {
       const st = state.companion.status;
@@ -3646,39 +3668,45 @@
         cpState.innerHTML = '<span class="cp-dot"></span> 未连接 companion（扫描由本机 companion 执行，先启动它）';
       }
     }
-    let cpBusy = false;
-    async function connectCp() {
-      if (cpBusy) return false;
-      cpBusy = true;
-      cpBtn.disabled = true;
-      noteSet(cpNote, '连接中…');
-      const c = state.companion;
-      c.url = (cpUrl.value || c.url || '').trim();
-      c.token = (cpToken.value || '').trim();
-      saveCompanionPrefs();
-      startHeartbeat();
-      try {
-        c.status = await M.companionStatus(c.url, c.token);
-        c.error = '';
-        noteSet(cpNote, '已连接');
-        paintCp();
-        return true;
-      } catch (e) {
-        c.status = null;
-        noteSet(cpNote, String(e && e.message || e), true);
-        paintCp();
-        return false;
-      } finally {
-        cpBusy = false;
-        cpBtn.disabled = false;
-      }
+    // 按共享 state 刷新 Web 侧输入框与状态（分析台连接/断开、切回本页时调用）
+    webSync = () => {
+      cpUrl.value = state.companion.url || '';
+      cpToken.value = state.companion.token || '';
+      paintCp();
+    };
+    let cpPromise = null;
+    function connectCp() {
+      if (cpPromise) return cpPromise; // 连接进行中：调用方等同一个结果
+      cpPromise = (async () => {
+        cpBtn.disabled = true;
+        noteSet(cpNote, '连接中…');
+        const c = state.companion;
+        c.url = (cpUrl.value || c.url || '').trim();
+        c.token = (cpToken.value || '').trim();
+        saveCompanionPrefs();
+        startHeartbeat();
+        try {
+          c.status = await M.companionStatus(c.url, c.token);
+          c.error = '';
+          noteSet(cpNote, '已连接');
+          syncCompanionUI();
+          return true;
+        } catch (e) {
+          c.status = null;
+          noteSet(cpNote, String(e && e.message || e), true);
+          syncCompanionUI();
+          return false;
+        } finally {
+          cpBtn.disabled = false;
+          cpPromise = null;
+        }
+      })();
+      return cpPromise;
     }
     cpBtn.addEventListener('click', connectCp);
     webOnShow = () => {
-      cpUrl.value = state.companion.url || cpUrl.value;
-      cpToken.value = state.companion.token || cpToken.value;
-      paintCp();
-      if (state.companion.token && !cpBusy) connectCp();
+      webSync();
+      if (state.companion.token && !cpPromise) connectCp();
     };
     paintCp();
 
@@ -3694,6 +3722,36 @@
     tabs.port.addEventListener('click', () => showWeb('port'));
 
     const statusClass = code => (code >= 200 && code < 300 ? 'c2' : (code >= 300 && code < 400 ? 'c3' : 'c4'));
+    const hitCount = st => (typeof st.hits === 'number' ? st.hits : (st.results || []).length);
+
+    // 扫描轮询：串行 setTimeout 链（上一次返回才发下一次，慢响应不会乱序盖掉终态）；
+    // 凭据在启动时固化（扫描中改连接栏不影响在跑任务）；查询失败有上限重试并保留停止入口。
+    function pollScan(job, api) {
+      const tick = async () => {
+        if (api.getJob() !== job || job.finished) return;
+        try {
+          const st = await M.companionScanStatus(job.cred.url, job.cred.token, job.id);
+          if (api.getJob() !== job || job.finished) return;
+          job.failures = 0;
+          api.tick(st);
+          if (!job.finished) job.timer = setTimeout(tick, 350);
+        } catch (err) {
+          if (api.getJob() !== job || job.finished) return;
+          job.failures += 1;
+          if (job.failures <= 6) {
+            if (!job.stopping) noteSet(api.note, '查询进度失败，重试中…（' + (err && err.message || err) + '）', true);
+            job.timer = setTimeout(tick, Math.min(2000, 350 * job.failures));
+            return;
+          }
+          job.finished = true;
+          job.timer = null;
+          api.run.disabled = false;
+          api.stop.disabled = true;
+          noteSet(api.note, '查询进度失败，已停止跟踪（任务可能仍在 companion 中运行）：' + (err && err.message || err), true);
+        }
+      };
+      job.timer = setTimeout(tick, 0);
+    }
 
     // ---- 目录扫描 ----
     const dirForm = $('#web-dir'), dirNote = $('#web-dir-note'), dirRes = $('#web-dir-results');
@@ -3704,65 +3762,65 @@
     dirDict.addEventListener('change', syncDirCustom);
     syncDirCustom();
     dirCustomLoad.addEventListener('click', () => dirCustomFile.click());
-    dirCustomFile.addEventListener('change', async () => {
+    let dirFilePending = false;
+    dirCustomFile.addEventListener('change', () => {
       const f = dirCustomFile.files[0];
+      dirCustomFile.value = ''; // 清空后再次选择同一文件也能触发 change
       if (!f) return;
-      try {
-        const text = await f.text();
+      dirFilePending = true;
+      dirCustomLoad.disabled = true;
+      noteSet(dirCustomNote, '读取中…');
+      f.text().then(text => {
         dirCustomText.value = text;
         noteSet(dirCustomNote, '已读入 ' + f.name + '（' + text.length + ' 字符）');
-      } catch (e) { noteSet(dirCustomNote, '读取文件失败', true); }
+      }).catch(() => { noteSet(dirCustomNote, '读取文件失败', true); })
+        .finally(() => { dirFilePending = false; dirCustomLoad.disabled = false; });
     });
 
     let dirJob = null;
-    function renderDirResults(list) {
+    function renderDirResults(list, total) {
       const cap = 1000;
+      const hits = typeof total === 'number' ? total : list.length;
       dirRes.innerHTML = list.slice(0, cap).map(r =>
         '<div class="webrow"><span class="code ' + statusClass(r.code) + '">' + esc(r.code) + '</span>' +
         '<span class="path">' + esc(r.path) + '</span>' +
-        '<span class="meta">' + esc(fmtSize(r.size)) + ' · ' + esc(r.ms) + ' ms</span>' +
+        '<span class="meta">' + (r.truncated ? '≥' : '') + esc(fmtSize(r.size)) + ' · ' + esc(r.ms) + ' ms</span>' +
         (r.location ? '<span class="loc">→ ' + esc(r.location) + '</span>' : '') + '</div>').join('') +
-        (list.length > cap ? '<div class="cp-note">只显示前 ' + cap + ' 条（共 ' + list.length + ' 条命中）</div>' : '');
+        (hits > cap ? '<div class="cp-note">只显示前 ' + cap + ' 条（共 ' + hits + ' 条命中）</div>' : '');
     }
     function dirTick(st) {
       if (st.total) { dirProgress.hidden = false; dirProgress.max = st.total; dirProgress.value = st.done; }
-      renderDirResults(st.results || []);
+      const hits = hitCount(st);
+      renderDirResults(st.results || [], hits);
       const extra = st.extra || {};
       if (st.state === 'running') {
-        let note = '扫描中… ' + st.done + '/' + st.total;
-        if (extra.dict) note += ' · 字典 ' + extra.dict.label + '（' + extra.dict.count + ' 条）';
-        if (extra.baseline) note += ' · 软 404 基准 ' + extra.baseline.status + ' / ' + extra.baseline.length + 'B';
-        if (extra.errors) note += ' · 网络错误 ' + extra.errors;
-        noteSet(dirNote, note);
+        if (dirJob && dirJob.stopping) {
+          noteSet(dirNote, '正在停止…（等待在途请求结束）');
+        } else {
+          let note = '扫描中… ' + st.done + '/' + st.total + ' · 命中 ' + hits + ' 条';
+          if (extra.dict) note += ' · 字典 ' + extra.dict.label + '（' + extra.dict.count + ' 条）';
+          if (extra.baseline) note += ' · 软 404 基准 ' + extra.baseline.status + ' / ' + extra.baseline.length + 'B';
+          if (extra.errors) note += ' · 网络错误 ' + extra.errors;
+          noteSet(dirNote, note);
+        }
       } else {
-        if (dirJob && dirJob.timer) { clearInterval(dirJob.timer); dirJob.timer = null; }
+        if (dirJob) {
+          dirJob.stopping = false;
+          dirJob.finished = true;
+          if (dirJob.timer) { clearTimeout(dirJob.timer); dirJob.timer = null; }
+        }
         dirRun.disabled = false;
         dirStop.disabled = true;
         if (st.state === 'error') noteSet(dirNote, st.error || '扫描失败', true);
-        else if (st.state === 'stopped') noteSet(dirNote, '已停止 · ' + st.done + '/' + st.total + ' · 命中 ' + (st.results || []).length + ' 条');
-        else noteSet(dirNote, '完成 · ' + st.total + ' 条 · 命中 ' + (st.results || []).length + ' 条 · ' + (st.elapsed_ms / 1000).toFixed(1) + ' s' + (extra.errors ? ' · 网络错误 ' + extra.errors : ''));
+        else if (st.state === 'stopped') noteSet(dirNote, '已停止 · ' + st.done + '/' + st.total + ' · 命中 ' + hits + ' 条');
+        else noteSet(dirNote, '完成 · ' + st.total + ' 条 · 命中 ' + hits + ' 条 · ' + (st.elapsed_ms / 1000).toFixed(1) + ' s' + (extra.errors ? ' · 网络错误 ' + extra.errors : ''));
       }
     }
-    function startDirPolling(id) {
-      dirJob = { id: id, timer: null };
+    function startDirPolling(id, cred) {
+      dirJob = { id: id, cred: cred, timer: null, stopping: false, finished: false, failures: 0 };
       dirStop.disabled = false;
       dirProgress.hidden = false; dirProgress.value = 0;
-      const tick = async () => {
-        if (!dirJob || dirJob.id !== id) return;
-        try {
-          const st = await M.companionScanStatus(state.companion.url, state.companion.token, id);
-          if (!dirJob || dirJob.id !== id) return;
-          dirTick(st);
-        } catch (err) {
-          if (dirJob && dirJob.id === id) {
-            if (dirJob.timer) { clearInterval(dirJob.timer); dirJob.timer = null; }
-            dirRun.disabled = false; dirStop.disabled = true;
-            noteSet(dirNote, '查询进度失败：' + (err.message || err), true);
-          }
-        }
-      };
-      dirJob.timer = setInterval(tick, 350);
-      tick();
+      pollScan(dirJob, { getJob: () => dirJob, note: dirNote, run: dirRun, stop: dirStop, tick: dirTick });
     }
     dirForm.addEventListener('submit', async e => {
       e.preventDefault();
@@ -3770,6 +3828,7 @@
       const url = $('#web-dir-url').value.trim();
       if (!url) { noteSet(dirNote, '请填写目标 URL', true); return; }
       const dict = dirDict.value;
+      if (dict === 'custom' && dirFilePending) { noteSet(dirNote, '字典文件还在读取，请稍候', true); return; }
       const params = {
         url: url, dict: dict,
         threads: Number($('#web-dir-threads').value) || 20,
@@ -3785,25 +3844,39 @@
         if (!text.trim()) { noteSet(dirNote, '自定义字典为空：粘贴路径或读入 .txt', true); return; }
         params.customDict = text;
       }
+      dirRun.disabled = true;
       const c = state.companion;
-      if (!c.status) { const ok = await connectCp(); if (!ok) { noteSet(dirNote, '未连上 companion：见上方提示', true); return; } }
-      dirRun.disabled = true; dirStop.disabled = true;
+      if (!c.status) {
+        noteSet(dirNote, '正在连接 companion…');
+        const ok = await connectCp();
+        if (!ok) { dirRun.disabled = false; noteSet(dirNote, '未连上 companion：见上方提示', true); return; }
+      }
+      const cred = { url: c.url, token: c.token };
+      dirStop.disabled = true;
       noteSet(dirNote, '正在启动扫描…');
       dirRes.innerHTML = '';
       try {
-        const r = await M.companionScanStart(c.url, c.token, { kind: 'dir', params: params });
-        startDirPolling(r.id);
+        const r = await M.companionScanStart(cred.url, cred.token, { kind: 'dir', params: params });
+        startDirPolling(r.id, cred);
       } catch (err) {
         dirRun.disabled = false;
         noteSet(dirNote, err.message || String(err), true);
       }
     });
     dirStop.addEventListener('click', async () => {
-      if (!dirJob) return;
+      const job = dirJob;
+      if (!job || job.finished) return;
+      job.stopping = true;
       dirStop.disabled = true;
       noteSet(dirNote, '正在停止…');
-      try { await M.companionScanStop(state.companion.url, state.companion.token, dirJob.id); }
-      catch (err) { noteSet(dirNote, err.message || String(err), true); dirStop.disabled = false; }
+      try { await M.companionScanStop(job.cred.url, job.cred.token, job.id); }
+      catch (err) {
+        if (dirJob === job && !job.finished) {
+          job.stopping = false;
+          dirStop.disabled = false;
+          noteSet(dirNote, err.message || String(err), true);
+        }
+      }
     });
 
     // ---- 端口扫描 ----
@@ -3814,47 +3887,45 @@
     portPreset.addEventListener('change', syncPortCustom);
     syncPortCustom();
     let portJob = null;
-    function renderPortResults(list) {
-      portRes.innerHTML = list.slice(0, 1000).map(r =>
+    function renderPortResults(list, total) {
+      const cap = 1000;
+      const hits = typeof total === 'number' ? total : list.length;
+      portRes.innerHTML = list.slice(0, cap).map(r =>
         '<div class="webrow"><span class="code c2">' + esc(r.port) + '</span>' +
         '<span class="path">' + esc(r.service || '—') + '</span>' +
-        '<span class="meta">' + esc(r.banner || '') + '</span></div>').join('');
+        '<span class="meta">' + esc(r.banner || '') + '</span></div>').join('') +
+        (hits > cap ? '<div class="cp-note">只显示前 ' + cap + ' 条（共 ' + hits + ' 个开放端口）</div>' : '');
     }
     function portTick(st) {
       if (st.total) { portProgress.hidden = false; portProgress.max = st.total; portProgress.value = st.done; }
-      renderPortResults(st.results || []);
+      const hits = hitCount(st);
+      renderPortResults(st.results || [], hits);
       const extra = st.extra || {};
       if (st.state === 'running') {
-        noteSet(portNote, '扫描中… ' + st.done + '/' + st.total + (extra.address ? ' · ' + extra.address : '') + ' · 发现 ' + (st.results || []).length + ' 个开放端口');
+        if (portJob && portJob.stopping) {
+          noteSet(portNote, '正在停止…（等待在途连接结束）');
+        } else {
+          noteSet(portNote, '扫描中… ' + st.done + '/' + st.total + (extra.address ? ' · ' + extra.address : '') +
+            ' · 发现 ' + hits + ' 个开放端口' + (extra.errors ? ' · 网络错误 ' + extra.errors : ''));
+        }
       } else {
-        if (portJob && portJob.timer) { clearInterval(portJob.timer); portJob.timer = null; }
+        if (portJob) {
+          portJob.stopping = false;
+          portJob.finished = true;
+          if (portJob.timer) { clearTimeout(portJob.timer); portJob.timer = null; }
+        }
         portRun.disabled = false;
         portStop.disabled = true;
         if (st.state === 'error') noteSet(portNote, st.error || '扫描失败', true);
-        else if (st.state === 'stopped') noteSet(portNote, '已停止 · ' + st.done + '/' + st.total + ' · 开放 ' + (st.results || []).length + ' 个');
-        else noteSet(portNote, '完成 · ' + st.total + ' 个端口 · 开放 ' + (st.results || []).length + ' 个 · ' + (st.elapsed_ms / 1000).toFixed(1) + ' s' + (extra.address ? ' · ' + extra.address : ''));
+        else if (st.state === 'stopped') noteSet(portNote, '已停止 · ' + st.done + '/' + st.total + ' · 开放 ' + hits + ' 个');
+        else noteSet(portNote, '完成 · ' + st.total + ' 个端口 · 开放 ' + hits + ' 个 · ' + (st.elapsed_ms / 1000).toFixed(1) + ' s' + (extra.address ? ' · ' + extra.address : '') + (extra.errors ? ' · 网络错误 ' + extra.errors : ''));
       }
     }
-    function startPortPolling(id) {
-      portJob = { id: id, timer: null };
+    function startPortPolling(id, cred) {
+      portJob = { id: id, cred: cred, timer: null, stopping: false, finished: false, failures: 0 };
       portStop.disabled = false;
       portProgress.hidden = false; portProgress.value = 0;
-      const tick = async () => {
-        if (!portJob || portJob.id !== id) return;
-        try {
-          const st = await M.companionScanStatus(state.companion.url, state.companion.token, id);
-          if (!portJob || portJob.id !== id) return;
-          portTick(st);
-        } catch (err) {
-          if (portJob && portJob.id === id) {
-            if (portJob.timer) { clearInterval(portJob.timer); portJob.timer = null; }
-            portRun.disabled = false; portStop.disabled = true;
-            noteSet(portNote, '查询进度失败：' + (err.message || err), true);
-          }
-        }
-      };
-      portJob.timer = setInterval(tick, 350);
-      tick();
+      pollScan(portJob, { getJob: () => portJob, note: portNote, run: portRun, stop: portStop, tick: portTick });
     }
     portForm.addEventListener('submit', async e => {
       e.preventDefault();
@@ -3872,25 +3943,39 @@
         if (!ports) { noteSet(portNote, '请填写端口（如 80,443,8000-8100）', true); return; }
         params.ports = ports;
       }
+      portRun.disabled = true;
       const c = state.companion;
-      if (!c.status) { const ok = await connectCp(); if (!ok) { noteSet(portNote, '未连上 companion：见上方提示', true); return; } }
-      portRun.disabled = true; portStop.disabled = true;
+      if (!c.status) {
+        noteSet(portNote, '正在连接 companion…');
+        const ok = await connectCp();
+        if (!ok) { portRun.disabled = false; noteSet(portNote, '未连上 companion：见上方提示', true); return; }
+      }
+      const cred = { url: c.url, token: c.token };
+      portStop.disabled = true;
       noteSet(portNote, '正在启动扫描…');
       portRes.innerHTML = '';
       try {
-        const r = await M.companionScanStart(c.url, c.token, { kind: 'port', params: params });
-        startPortPolling(r.id);
+        const r = await M.companionScanStart(cred.url, cred.token, { kind: 'port', params: params });
+        startPortPolling(r.id, cred);
       } catch (err) {
         portRun.disabled = false;
         noteSet(portNote, err.message || String(err), true);
       }
     });
     portStop.addEventListener('click', async () => {
-      if (!portJob) return;
+      const job = portJob;
+      if (!job || job.finished) return;
+      job.stopping = true;
       portStop.disabled = true;
       noteSet(portNote, '正在停止…');
-      try { await M.companionScanStop(state.companion.url, state.companion.token, portJob.id); }
-      catch (err) { noteSet(portNote, err.message || String(err), true); portStop.disabled = false; }
+      try { await M.companionScanStop(job.cred.url, job.cred.token, job.id); }
+      catch (err) {
+        if (portJob === job && !job.finished) {
+          job.stopping = false;
+          portStop.disabled = false;
+          noteSet(portNote, err.message || String(err), true);
+        }
+      }
     });
   }
 

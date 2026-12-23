@@ -732,7 +732,123 @@ function zeroBmp() {
     if (!await waitFor(`document.querySelector('#web-dir-note').textContent.length > 0 && document.querySelector('#web-dir-run').disabled === false`, 8000)) {
       throw new Error('Web 扫描未连 companion 时没有提示：' + await ev(`document.querySelector('#web-dir-note').textContent`));
     }
-    extra.webScan = webState;
+    // Web 扫描（桩 companion）：连接 → 目录扫描 running→done（HTML 元字符转义）→ 轮询失败重试 → 端口扫描停止
+    await ev(`(() => {
+      const M = window.MDZ;
+      window.__webOrig = { status: M.companionStatus, start: M.companionScanStart, stat: M.companionScanStatus, stop: M.companionScanStop };
+      const calls = window.__webCalls = { status: 0, start: [], stat: 0, stop: [] };
+      window.__webMode = 'dir1';
+      window.__portStopped = false;
+      window.__xss = undefined;
+      M.companionStatus = async (url, token) => {
+        calls.status++;
+        return { ok: true, version: '0.7.0', tools: {}, actions: [], scan: { common_ports: [80], wordlists: { common: 10, full: { path: 'x/dicc.txt', count: 42 } } } };
+      };
+      M.companionScanStart = async (url, token, payload) => {
+        calls.start.push({ url: url, token: token, payload: payload });
+        return { ok: true, id: payload.kind === 'dir' ? (window.__webMode === 'dir2' ? 'J2' : 'J1') : 'P1', kind: payload.kind };
+      };
+      M.companionScanStatus = async (url, token, id) => {
+        calls.stat++;
+        if (id === 'J1') {
+          if (calls.dir1) return { ok: true, id: id, kind: 'dir', state: 'done', error: null, done: 2, total: 2, hits: 2, truncated: false, elapsed_ms: 1200,
+            results: [
+              { path: '/<img src=x onerror=window.__xss=1>', code: 200, size: 9, ms: 2, location: '"><img src=x onerror=window.__xss=2>' },
+              { path: '/ok', code: 403, size: 3, ms: 1, location: '' }
+            ], extra: { errors: 0 } };
+          calls.dir1 = true;
+          return { ok: true, id: id, kind: 'dir', state: 'running', error: null, done: 1, total: 2, hits: 1, truncated: false, results: [{ path: '/x', code: 200, size: 1, ms: 1, location: '' }], extra: { dict: { label: '常用字典', count: 2 }, baseline: { status: 404, length: 12 } } };
+        }
+        if (id === 'J2') {
+          if (calls.dir2fail) return { ok: true, id: id, kind: 'dir', state: 'done', error: null, done: 1, total: 1, hits: 1, truncated: false, elapsed_ms: 50, results: [{ path: '/a', code: 200, size: 1, ms: 1, location: '' }], extra: {} };
+          calls.dir2fail = true;
+          throw new Error('stub 网络抖动');
+        }
+        if (id === 'P1') {
+          return window.__portStopped
+            ? { ok: true, id: id, kind: 'port', state: 'stopped', error: null, done: 3, total: 100, hits: 1, truncated: false, results: [{ port: 22, service: 'ssh', banner: 'SSH-2.0-OpenSSH' }], extra: { address: '127.0.0.1', errors: 0 }, elapsed_ms: 900 }
+            : { ok: true, id: id, kind: 'port', state: 'running', error: null, done: 3, total: 100, hits: 0, truncated: false, results: [], extra: { address: '127.0.0.1' }, elapsed_ms: 300 };
+        }
+        throw new Error('unknown id ' + id);
+      };
+      M.companionScanStop = async (url, token, id) => {
+        calls.stop.push({ url: url, token: token, id: id });
+        await new Promise(r => setTimeout(r, 500));
+        window.__portStopped = true;
+        return { ok: true, id: id, stopping: true };
+      };
+      const tok = document.querySelector('#web-cp-token');
+      tok.value = 'stubtoken'; tok.dispatchEvent(new Event('input'));
+      document.querySelector('#web-cp-url').value = 'http://127.0.0.1:8765';
+      document.querySelector('#web-cp-connect').click();
+    })()`);
+    if (!await waitFor(`document.querySelector('#web-cp-state').textContent.includes('已连接 · v0.7.0 · 全部字典 42 条')`)) {
+      throw new Error('Web 桩连接失败：' + await ev(`document.querySelector('#web-cp-state').textContent + ' / ' + document.querySelector('#web-cp-note').textContent`));
+    }
+    // 分析台与 Web 扫描共用连接参数：连接状态要同步到分析台面板
+    const cpSync = await ev(`(() => {
+      const has = !!document.querySelector('#cp-url');
+      return { has: has, url: has ? document.querySelector('#cp-url').value : '', token: has ? document.querySelector('#cp-token').value : '', state: has ? document.querySelector('#cp-state').textContent : '' };
+    })()`);
+    if (cpSync.has && (cpSync.url !== 'http://127.0.0.1:8765' || cpSync.token !== 'stubtoken' || !cpSync.state.includes('已连接'))) {
+      throw new Error('Web 连接未同步到分析台 companion 面板：' + JSON.stringify(cpSync));
+    }
+    await ev(`(() => {
+      document.querySelector('#web-dir-url').value = 'http://stub.local/';
+      const dd = document.querySelector('#web-dir-dict'); dd.value = 'common'; dd.dispatchEvent(new Event('change'));
+      document.querySelector('#web-dir-filter').checked = true;
+      document.querySelector('#web-dir-run').click();
+    })()`);
+    if (!await waitFor(`document.querySelector('#web-dir-note').textContent.includes('完成 · 2 条 · 命中 2 条')`, 8000)) {
+      throw new Error('Web 目录扫描（桩）未完成：' + await ev(`document.querySelector('#web-dir-note').textContent`));
+    }
+    const webDir = await ev(`(() => {
+      const res = document.querySelector('#web-dir-results');
+      return {
+        text: res.textContent,
+        injected: res.querySelector('img') !== null,
+        xss: window.__xss === undefined,
+        runEnabled: !document.querySelector('#web-dir-run').disabled,
+        stopDisabled: document.querySelector('#web-dir-stop').disabled,
+        stat: window.__webCalls.stat,
+        start: window.__webCalls.start.length
+      };
+    })()`);
+    if (!webDir.text.includes('/<img src=x onerror=window.__xss=1>') || webDir.injected || !webDir.xss || !webDir.runEnabled || !webDir.stopDisabled || webDir.stat !== 2 || webDir.start !== 1) {
+      throw new Error('Web 目录扫描结果异常：' + JSON.stringify(webDir));
+    }
+    await ev(`(() => { window.__webMode = 'dir2'; document.querySelector('#web-dir-run').click(); })()`);
+    if (!await waitFor(`document.querySelector('#web-dir-note').textContent.includes('完成 · 1 条 · 命中 1 条')`, 8000)) {
+      throw new Error('Web 轮询失败后未重试恢复：' + await ev(`document.querySelector('#web-dir-note').textContent`));
+    }
+    await ev(`(() => {
+      document.querySelector('#web-sub-port').click();
+      document.querySelector('#web-port-host').value = '127.0.0.1';
+      const pp = document.querySelector('#web-port-preset'); pp.value = 'custom'; pp.dispatchEvent(new Event('change'));
+      document.querySelector('#web-port-custom').value = '22';
+      document.querySelector('#web-port-run').click();
+    })()`);
+    if (!await waitFor(`document.querySelector('#web-port-note').textContent.includes('扫描中')`, 8000)) {
+      throw new Error('Web 端口扫描（桩）未开始：' + await ev(`document.querySelector('#web-port-note').textContent`));
+    }
+    await ev(`document.querySelector('#web-port-stop').click()`);
+    await sleep(450);
+    const portStopping = await ev(`document.querySelector('#web-port-note').textContent`);
+    if (!portStopping.includes('正在停止')) throw new Error('停止中的提示被轮询覆盖：' + portStopping);
+    if (!await waitFor(`document.querySelector('#web-port-note').textContent.includes('已停止 · 3/100 · 开放 1 个')`, 8000)) {
+      throw new Error('Web 端口扫描停止未收敛：' + await ev(`document.querySelector('#web-port-note').textContent`));
+    }
+    const webPort = await ev(`(() => ({
+      stopCalls: window.__webCalls.stop,
+      stopDisabled: document.querySelector('#web-port-stop').disabled,
+      runEnabled: !document.querySelector('#web-port-run').disabled,
+      results: document.querySelector('#web-port-results').textContent
+    }))()`);
+    if (webPort.stopCalls.length !== 1 || webPort.stopCalls[0].id !== 'P1' || webPort.stopCalls[0].token !== 'stubtoken' || !webPort.stopDisabled || !webPort.runEnabled || !webPort.results.includes('SSH-2.0-OpenSSH')) {
+      throw new Error('Web 端口扫描停止异常：' + JSON.stringify(webPort));
+    }
+    await ev(`(() => { const M = window.MDZ, o = window.__webOrig; M.companionStatus = o.status; M.companionScanStart = o.start; M.companionScanStatus = o.stat; M.companionScanStop = o.stop; })()`);
+    extra.webScan = Object.assign({}, webState, { dirStat: webDir.stat, portStop: webPort.stopCalls.length, cpSync: cpSync.has });
     await ev(`document.querySelector('#viewtabs [data-view="analysis"]').click()`);
 
     // 可选：对真实赛题跑一遍「候选尺寸 → 修复 → 重新分析」

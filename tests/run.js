@@ -2040,6 +2040,30 @@ async function checkAsyncFeatures() {
   }
   const invalid = await M.cipherApply({ algorithm: 'xor', key: 'aa', text: '001z', direction: 'decrypt', format: 'hex' }).then(() => false, () => true);
   check('密码工具拒绝不完整或含非法字符的 Hex', invalid);
+  // companion 扫描客户端：路径、URL 编码、请求头（桩 fetch）
+  const seenFetch = [];
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    seenFetch.push({ url: url, method: init && init.method, headers: init && init.headers, body: init && init.body });
+    return { ok: true, status: 200, text: async () => JSON.stringify({ ok: true, id: 'J 1', state: 'running', results: [] }) };
+  };
+  try {
+    const started = await M.companionScanStart('http://127.0.0.1:8765/', 'tok123', { kind: 'dir', params: { url: 'http://x/' } });
+    await M.companionScanStatus('http://127.0.0.1:8765', 'tok123', 'a b/c');
+    await M.companionScanStop('http://127.0.0.1:8765', 'tok123', 'J 1');
+    check('companionScanStart 走 /api/scan/start + token 头 + JSON body',
+      started.id === 'J 1' && seenFetch[0].url === 'http://127.0.0.1:8765/api/scan/start' && seenFetch[0].method === 'POST' &&
+      seenFetch[0].headers['X-MDZ-Token'] === 'tok123' && JSON.parse(seenFetch[0].body).kind === 'dir');
+    check('companionScanStatus 对 id 做 URL 编码',
+      seenFetch[1].url === 'http://127.0.0.1:8765/api/scan/status?id=a%20b%2Fc' && seenFetch[1].method === 'GET' && seenFetch[1].headers['X-MDZ-Token'] === 'tok123');
+    check('companionScanStop 走 /api/scan/stop',
+      seenFetch[2].url === 'http://127.0.0.1:8765/api/scan/stop' && seenFetch[2].method === 'POST' && JSON.parse(seenFetch[2].body).id === 'J 1');
+    const noKind = await Promise.resolve().then(() => M.companionScanStart('http://127.0.0.1:8765', 'tok123', { params: {} })).then(() => false, () => true);
+    const nonLoop = await M.companionScanStatus('http://example.com', 'tok123', 'x').then(() => false, () => true);
+    check('扫描客户端拒绝缺 kind 与非回环地址', noKind && nonLoop);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
 }
 
 checkAsyncFeatures().catch(e => check('异步功能回归', false, e.stack || e.message)).then(() => {

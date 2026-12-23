@@ -3,6 +3,7 @@
 import base64
 import http.client
 import json
+import os
 import shutil
 import socket
 import sys
@@ -227,7 +228,10 @@ class ScanUnit(unittest.TestCase):
         self.assertEqual(companion.parse_port_spec("80,443,8000-8002"), [80, 443, 8000, 8001, 8002])
         self.assertEqual(companion.parse_port_spec("8002-8000"), [8000, 8001, 8002])
         self.assertEqual(companion.parse_port_spec(" 80 , 80 "), [80])
-        for bad in ("", " ", "0", "65536", "abc", "80-"):
+        self.assertEqual(companion.parse_port_spec("8000 - 8002"), [8000, 8001, 8002])
+        self.assertEqual(companion.parse_port_spec("80\t443"), [80, 443])
+        self.assertEqual(companion.parse_port_spec("80\n443"), [80, 443])
+        for bad in ("", " ", "0", "65536", "abc", "80-", "-80", "1-2-3", "8_0", "+80", "８０"):
             with self.assertRaises(companion.CompanionError, msg=bad):
                 companion.parse_port_spec(bad)
 
@@ -237,6 +241,15 @@ class ScanUnit(unittest.TestCase):
         self.assertEqual(companion.resolve_scan_ports({"preset": "custom", "ports": "9,10-11"}), [9, 10, 11])
         with self.assertRaises(companion.CompanionError):
             companion.resolve_scan_ports({"preset": "custom", "ports": ""})
+
+    def test_scan_number_params(self):
+        self.assertEqual(companion._scan_float({"timeout": 0}, "timeout", 1.0, 0.1, 10.0), 0.1)
+        self.assertEqual(companion._scan_float({"timeout": -5}, "timeout", 1.0, 0.1, 10.0), 0.1)
+        self.assertEqual(companion._scan_float({"timeout": 99}, "timeout", 1.0, 0.1, 10.0), 10.0)
+        self.assertEqual(companion._scan_float({"timeout": "x"}, "timeout", 1.0, 0.1, 10.0), 1.0)
+        self.assertEqual(companion._scan_float({"timeout": float("nan")}, "timeout", 1.0, 0.1, 10.0), 1.0)
+        self.assertEqual(companion._scan_int({"threads": 0}, "threads", 20, 1, 64), 1)
+        self.assertEqual(companion._scan_int({"threads": 999}, "threads", 20, 1, 64), 64)
 
     def test_common_wordlist(self):
         words = companion.common_wordlist()
@@ -255,21 +268,73 @@ class ScanUnit(unittest.TestCase):
         with self.assertRaises(companion.CompanionError):
             companion._scan_dir_words({"dict": "custom", "customDict": ""})
 
-    def test_full_wordlist_info_shape(self):
-        info = companion.full_wordlist_info()
-        self.assertIn("path", info)
-        self.assertIn("count", info)
+    def test_scan_dir_words_dedupe_placeholder_and_query(self):
+        words, _ = companion._scan_dir_words({"dict": "custom", "customDict": "admin\n/admin\nadmin/\nadmin\n"})
+        self.assertEqual(words, ["admin", "admin/"])
+        base = "index.%EXT%\n/api?x=1\na.b\nfoo#frag\n%EXT%\n"
+        words, _ = companion._scan_dir_words({"dict": "custom", "customDict": base})
+        self.assertEqual(words, ["/api?x=1", "a.b", "foo#frag"])  # 无扩展名时 %EXT% 行跳过（同 dirsearch）
+        words, _ = companion._scan_dir_words({"dict": "custom", "customDict": base, "extensions": "php,bak"})
+        self.assertEqual(words, [
+            "index.%EXT%", "/api?x=1", "a.b", "foo#frag", "%EXT%",
+            "index.php", "index.bak", "/api.php?x=1", "/api.bak?x=1",
+            "foo.php#frag", "foo.bak#frag", "php", "bak",
+        ])
+        with self.assertRaises(companion.CompanionError):
+            companion._scan_dir_words({"dict": "custom", "customDict": "a\n", "extensions": ",".join("e%d" % i for i in range(51))})
+        with self.assertRaises(companion.CompanionError):
+            companion._scan_dir_words({"dict": "custom", "customDict": "a\n", "extensions": "x" * 25})
+
+    def test_full_wordlist_behavior(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "dicc.txt"
+            content = "# c\n\nadmin\nadmin\n/app\nindex.%EXT%\nbackup.%EXT%\nfoo?x=1\n"
+            p.write_text(content, encoding="utf-8")
+            with mock.patch.object(companion, "find_full_wordlist", return_value=p):
+                words, label = companion._scan_dir_words({"dict": "full"})
+                self.assertEqual(words, ["admin", "/app", "foo?x=1"])
+                self.assertIn("dicc.txt", label)
+                words, _ = companion._scan_dir_words({"dict": "full", "extensions": "php"})
+                self.assertEqual(words, [
+                    "admin", "/app", "index.%EXT%", "backup.%EXT%", "foo?x=1",
+                    "admin.php", "/app.php", "index.php", "backup.php", "foo.php?x=1",
+                ])
+                self.assertEqual(companion.full_wordlist_info()["count"], 6)
+                p.write_text(content + "extra\n", encoding="utf-8")
+                stamp = time.time() + 10
+                os.utime(p, (stamp, stamp))
+                self.assertEqual(companion.full_wordlist_info()["count"], 7)
+            with mock.patch.object(companion, "find_full_wordlist", return_value=None):
+                with self.assertRaises(companion.CompanionError) as cm:
+                    companion._scan_dir_words({"dict": "full"})
+                self.assertIn("dirsearch", str(cm.exception))
 
 
 class _ScanSite(BaseHTTPRequestHandler):
-    """测试用站点：固定几个 200/403/302，其余 404；wild=True 时未知路径返回 200。"""
+    """测试用站点：固定几个 200/403/302，其余 404；wild=True 时未知路径返回 200；chunked_wild 时未知路径返回 >128KB 的 chunked 200。"""
     wild = False
+    chunked_wild = False
+    requests = []
+    protocol_version = "HTTP/1.1"
 
     def log_message(self, *args):
         pass
 
+    def _send_chunked(self, size: int):
+        self.send_response(200)
+        self.send_header("Transfer-Encoding", "chunked")
+        self.end_headers()
+        block = b"x" * 4096
+        sent = 0
+        while sent < size:
+            part = block[: min(len(block), size - sent)]
+            self.wfile.write(("%x\r\n" % len(part)).encode() + part + b"\r\n")
+            sent += len(part)
+        self.wfile.write(b"0\r\n\r\n")
+
     def do_GET(self):
         path = self.path
+        type(self).requests.append((path, self.headers.get("Cookie", "")))
         known = {"/admin/": 200, "/login.php": 200, "/flag.txt": 200, "/api/v1": 200}
         if path in known:
             body = b"hello " + path.encode()
@@ -287,6 +352,15 @@ class _ScanSite(BaseHTTPRequestHandler):
             self.send_header("Location", "/admin/")
             self.send_header("Content-Length", "0")
             self.end_headers()
+        elif path.startswith("/slow"):
+            time.sleep(0.3)
+            body = b"slow ok"
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        elif type(self).chunked_wild:
+            self._send_chunked(140000 if path == "/bigreal" else 135000)
         elif type(self).wild:
             body = b"wildcard page body"
             self.send_response(200)
@@ -301,10 +375,15 @@ class _ScanSite(BaseHTTPRequestHandler):
             self.wfile.write(body)
 
 
+class _QuietSite(ThreadingHTTPServer):
+    def handle_error(self, request, client_address):
+        pass  # 扫描端主动断开（读满上限即关）属正常现象，不刷 traceback
+
+
 class CompanionScanHTTP(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.site = ThreadingHTTPServer(("127.0.0.1", 0), _ScanSite)
+        cls.site = _QuietSite(("127.0.0.1", 0), _ScanSite)
         cls.site_port = cls.site.server_address[1]
         threading.Thread(target=cls.site.serve_forever, daemon=True).start()
         cls.srv = companion.make_server("127.0.0.1", 0, TOKEN, fake=True)
@@ -317,6 +396,11 @@ class CompanionScanHTTP(unittest.TestCase):
         cls.site.server_close()
         cls.srv.shutdown()
         cls.srv.server_close()
+
+    def setUp(self):
+        _ScanSite.requests.clear()
+        _ScanSite.wild = False
+        _ScanSite.chunked_wild = False
 
     def call(self, path, body=None, token=TOKEN):
         req = urllib.request.Request(
@@ -370,6 +454,87 @@ class CompanionScanHTTP(unittest.TestCase):
         self.assertEqual(found["/secret"]["code"], 403)
         self.assertEqual(found["/admin/"]["code"], 200)
         self.assertEqual(found["/admin/"]["size"], len("hello /admin/"))
+        self.assertEqual(st["hits"], 5)
+        self.assertFalse(st["truncated"])
+        self.assertFalse(found["/admin/"].get("truncated"))
+
+    def test_dir_scan_redirect_and_cookie(self):
+        params = {
+            "url": f"http://127.0.0.1:{self.site_port}/", "dict": "custom",
+            "customDict": "go\n", "cookie": "PHPSESSID=abc123", "threads": 1, "timeout": 2,
+        }
+        code, body = self.start_scan("dir", params)
+        self.assertEqual(code, 200)
+        st = self.wait_job(body["id"])
+        self.assertEqual(st["state"], "done")
+        self.assertEqual(len(st["results"]), 1)
+        r = st["results"][0]
+        self.assertEqual((r["path"], r["code"], r["location"]), ("/go", 302, "/admin/"))
+        paths = [p for p, _ in _ScanSite.requests]
+        self.assertIn("/go", paths)
+        self.assertNotIn("/admin/", paths)  # 302 不跟随
+        self.assertTrue(_ScanSite.requests)
+        self.assertTrue(all(c == "PHPSESSID=abc123" for _, c in _ScanSite.requests))
+
+    def test_dir_scan_rejects_bad_urls(self):
+        base = f"http://127.0.0.1:{self.site_port}"
+        for url in (f"{base}/?a=1", f"{base}/#frag", f"http://u:p@127.0.0.1:{self.site_port}/", "http://127.0.0.1:notaport/"):
+            code, body = self.start_scan("dir", {"url": url, "dict": "custom", "customDict": "admin/\n"})
+            self.assertEqual(code, 400, url)
+
+    def test_dir_scan_chunked_size_cap(self):
+        _ScanSite.chunked_wild = True
+        try:
+            params = {
+                "url": f"http://127.0.0.1:{self.site_port}/", "dict": "custom",
+                "customDict": "admin/\nbigreal\n", "threads": 2, "timeout": 3,
+            }
+            code, body = self.start_scan("dir", params)
+            self.assertEqual(code, 200)
+            st = self.wait_job(body["id"], timeout=20)
+            self.assertEqual(st["state"], "done")
+            found = {r["path"]: r for r in st["results"]}
+            self.assertIn("/admin/", found)
+            self.assertEqual(found["/admin/"]["size"], len("hello /admin/"))
+            self.assertFalse(found["/admin/"].get("truncated"))
+            self.assertIn("/bigreal", found)
+            self.assertTrue(found["/bigreal"].get("truncated"))
+            self.assertEqual(found["/bigreal"]["size"], companion._DIR_READ_CAP)
+        finally:
+            _ScanSite.chunked_wild = False
+
+    def test_dir_scan_ignores_env_proxy(self):
+        job = companion.ScanJob("dir", {
+            "url": f"http://127.0.0.1:{self.site_port}/", "dict": "custom",
+            "customDict": "admin/\n", "threads": 1, "timeout": 2,
+        })
+        env = {
+            "HTTP_PROXY": "http://127.0.0.1:9", "HTTPS_PROXY": "http://127.0.0.1:9",
+            "http_proxy": "http://127.0.0.1:9", "https_proxy": "http://127.0.0.1:9",
+            "NO_PROXY": "", "no_proxy": "",
+        }
+        with mock.patch.dict(os.environ, env):
+            companion.run_dir_job(job)
+        self.assertEqual([r["path"] for r in job.results], ["/admin/"])
+
+    def test_dir_scan_stop(self):
+        params = {
+            "url": f"http://127.0.0.1:{self.site_port}/", "dict": "custom",
+            "customDict": "slow1\nslow2\nslow3\nslow4\n", "threads": 1, "timeout": 2,
+        }
+        code, body = self.start_scan("dir", params)
+        self.assertEqual(code, 200)
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            _, st = self.call(f"/api/scan/status?id={body['id']}")
+            if st["state"] != "running" or st["total"]:
+                break
+            time.sleep(0.02)
+        code, stop = self.call("/api/scan/stop", json.dumps({"id": body["id"]}).encode())
+        self.assertEqual(code, 200)
+        st = self.wait_job(body["id"], timeout=10)
+        self.assertEqual(st["state"], "stopped")
+        self.assertLess(st["done"], st["total"])
 
     def test_dir_scan_soft404_filter(self):
         _ScanSite.wild = True
@@ -410,16 +575,52 @@ class CompanionScanHTTP(unittest.TestCase):
             ls.close()
 
     def test_scan_stop(self):
-        code, body = self.start_scan("port", {"host": "127.0.0.1", "preset": "1-65535",
-                                              "threads": 20, "timeout": 0.5})
-        self.assertEqual(code, 200)
-        time.sleep(0.2)
-        code, stop = self.call("/api/scan/stop", json.dumps({"id": body["id"]}).encode())
-        self.assertEqual(code, 200)
-        self.assertTrue(stop["stopping"])
-        st = self.wait_job(body["id"], timeout=10)
-        self.assertEqual(st["state"], "stopped")
-        self.assertLess(st["done"], st["total"])
+        # 用可控的慢 _scan_port 让任务停在「跑到一半」，不依赖平台 connect 延迟
+        def slow(job, family, sockaddr, port, timeout):
+            job.cancel.wait(5)
+        with mock.patch.object(companion, "_scan_port", slow):
+            code, body = self.start_scan("port", {"host": "127.0.0.1", "preset": "custom",
+                                                  "ports": "1-20", "threads": 2, "timeout": 0.5})
+            self.assertEqual(code, 200)
+            code, stop = self.call("/api/scan/stop", json.dumps({"id": body["id"]}).encode())
+            self.assertEqual(code, 200)
+            self.assertTrue(stop["stopping"])
+            st = self.wait_job(body["id"], timeout=10)
+            self.assertEqual(st["state"], "stopped")
+            self.assertLess(st["done"], st["total"])
+
+    def test_scan_limits_and_eviction(self):
+        def slow(job, family, sockaddr, port, timeout):
+            job.cancel.wait(5)
+
+        def fast(job, family, sockaddr, port, timeout):
+            pass
+
+        params = {"host": "127.0.0.1", "preset": "custom", "ports": "9", "threads": 1, "timeout": 0.2}
+        with mock.patch.object(companion, "_scan_port", slow):
+            ids = []
+            for _ in range(4):
+                code, body = self.start_scan("port", params)
+                self.assertEqual(code, 200)
+                ids.append(body["id"])
+            code, body = self.start_scan("port", params)
+            self.assertEqual(code, 429)
+            for jid in ids:
+                code, _ = self.call("/api/scan/stop", json.dumps({"id": jid}).encode())
+                self.assertEqual(code, 200)
+            for jid in ids:
+                self.assertEqual(self.wait_job(jid, timeout=10)["state"], "stopped")
+        with mock.patch.object(companion, "_scan_port", fast):
+            new_ids = []
+            for _ in range(13):
+                code, body = self.start_scan("port", params)
+                self.assertEqual(code, 200)
+                new_ids.append(body["id"])
+                self.assertEqual(self.wait_job(body["id"], timeout=10)["state"], "done")
+            self.assertLessEqual(len(self.srv.scan_jobs), 12)
+            self.assertNotIn(new_ids[0], self.srv.scan_jobs)
+            code, _ = self.call(f"/api/scan/status?id={new_ids[0]}")
+            self.assertEqual(code, 404)
 
     def test_scan_rejects_bad_requests(self):
         code, body = self.start_scan("nope", {})
@@ -432,9 +633,21 @@ class CompanionScanHTTP(unittest.TestCase):
         self.assertEqual(code, 400)
         code, body = self.start_scan("dir", {"url": "http://127.0.0.1:1/", "dict": "custom", "customDict": ""})
         self.assertEqual(code, 400)
+        code, body = self.call("/api/scan/start", b"{not json")
+        self.assertEqual(code, 400)
+        code, body = self.call("/api/scan/start", b"[1,2]")
+        self.assertEqual(code, 400)
+        code, body = self.call("/api/scan/start", json.dumps({"kind": "port", "params": [1]}).encode())
+        self.assertEqual(code, 400)
+        code, body = self.call("/api/scan/status")
+        self.assertEqual(code, 400)
         code, body = self.call("/api/scan/status?id=nope")
         self.assertEqual(code, 404)
         code, body = self.call("/api/scan/start", b"{}", token="wrong-token")
+        self.assertEqual(code, 401)
+        code, body = self.call("/api/scan/status?id=nope", token="wrong-token")
+        self.assertEqual(code, 401)
+        code, body = self.call("/api/scan/stop", b'{"id":"nope"}', token="wrong-token")
         self.assertEqual(code, 401)
         code, body = self.call("/api/scan/stop", b'{"id":"nope"}')
         self.assertEqual(code, 404)
