@@ -1,4 +1,4 @@
-# misc大手子 v1.3.0
+# misc大手子 v1.4.0
 
 [English](README.md) · **中文**
 
@@ -67,6 +67,8 @@
 | xz / lzma | **LZMA 单独格式解压已内置**，扫描到就自动解压并递归分析 |
 | steghide | 仍需外部程序（算法本身没法用 LSB 穷举代替） |
 | bkcrack | 仍需外部程序（ZIP 条目列表已内置） |
+| dirsearch | 「Web 扫描 → 目录扫描」在 companion 里实现（线程 + 软 404 基准）；「全部字典」直接读本机 dirsearch 的 `db/dicc.txt` |
+| nmap（端口扫描部分） | 「Web 扫描 → 端口扫描」：TCP connect + 服务名 + banner（不做 SYN 扫描 / 指纹） |
 
 ## 能力清单
 
@@ -156,11 +158,18 @@
 - MP3：ID3v2.2/2.3/2.4 文本帧、APIC、ID3v1、帧表/Xing/LAME、帧头比特信道；波形与频谱由浏览器解码 PCM 后生成
 - PCAP/PCAPNG：四种 magic、SHB/IDB/EPB/SPB、Ethernet/raw-IP/SLL/NULL、IPv4/IPv6、TCP 乱序重组、UDP、DNS、HTTP、**HTTP 对象提取**（Content-Length / chunked / multipart）、USB HID 键盘流量、ICMP/ICMPv6、TTL 异常、尾挂
 
+**Web 扫描（走本机 companion）**
+- 新顶层「Web 扫描」页，两个子页：目录扫描（dirsearch 式）与端口扫描；任务跑在 companion 里，页面轮询进度、随时可停
+- 目录扫描：目标 URL、字典三档（常用 = 内置 377 条 / 全部 = 运行时读本机 dirsearch 的 `db/dicc.txt` / 自定义 = 粘贴或上传 `.txt`）、附加后缀（只给无后缀单词追加）、线程（默认 20）、超时（默认 5s）、软 404 基准过滤；结果列状态码 / 长度 / 耗时 / Location；404 与等于基准的软 404 不计
+- 端口扫描：主机（先解析，优先 IPv4）、端口预设（常用 80 个 / 1–1024 / 1–65535 / 自定义 `80,443,8000-8100`）、线程（默认 200）、超时（默认 1s）；TCP connect，开放端口给服务名与 banner（读 256 字节）
+- companion 新增 `/api/scan/start|status|stop`；`/api/status` 增加 `scan` 信息（常用端口、字典可用性）
+
 ## 使用注意
 
 - **flag 格式**：默认只认 `flag{...}` / `ctf{...}` 这类「前缀{正文}」写法；换赛场时在侧栏改模板，`{}` 代表正文（ctfshow 的 PNG 隐写赛就填 `#{}#`）。设置存 localStorage，刷新后保留；自定义格式因为噪声大，只在我们自己解出来的上下文里认。
 - **只读**：分析过程不修改输入文件；修复是生成新副本。
-- **不上传**：全部在浏览器本地完成。
+- **不上传**：分析全部在浏览器本地完成。
+- **Web 扫描要联网**：只有「Web 扫描」页会主动发包，而且必须启动 companion；网页本体仍是零网络。只对已授权的目标（CTF / 本地靶场）使用。
 - **不支持**：JPEG DCT 隐写（steghide/outguess/F5）、口令爆破、WebP 像素解码（TIFF 基线像素已支持）、GIF 帧按处置/透明规则合成（逐帧解码已支持）、超大文件（默认像素上限 6M，可调到 20M）。
 - 双图对比要求两张图尺寸完全一致；不一致只给提示，不自动裁剪。对比按 8-bit 通道计算，16-bit 图只看低字节。
 - 宽或高为 0 的图会被拒绝解码/跳过渲染，不会拖垮整批分析。
@@ -203,6 +212,8 @@ python companion.py --fake-tools        # 没装外部工具时用假实现验�
 
 **所有外部动作都是手动按钮触发**——分析一个文件本身不会发起任何 companion 请求，只有点具体动作按钮才会调用。
 
+**Web 扫描**也用同一个 companion：在「Web 扫描」页填 URL / token 连接后即可扫描（与「外部工具」共用同一份 localStorage 连接参数）。扫描端点 `/api/scan/*` 走独立的任务线程，不占外部工具的 `run_lock`；最多同时跑 4 个扫描，最近 12 个任务留档。
+
 安全边界：
 
 - 只允许监听回环地址；传 `0.0.0.0` 会拒绝启动。
@@ -241,7 +252,7 @@ msedge --headless=new --dump-dom "file:///.../misc-dashouzi.html?selftest=1"
 # 浏览器冒烟（需要 Edge；验证自检、上传、位平面缩放、批量、双图对比、零尺寸、50 文件上限、Worker）
 node tests/cdp-smoke.js
 
-# 外部工具桥单元/HTTP/真实 exiftool 测试
+# 外部工具桥 + Web 扫描：单元 / HTTP / 真实 exiftool 测试
 python -m unittest tests.test_companion -v
 ```
 
@@ -278,7 +289,7 @@ src/75-companion.js 本机工具桥客户端、手动命令
 src/76-changelog.js 版本说明数据
 src/78-nodes.js     节点图求值
 src/80-ui.js        拖拽、结果渲染、查看器、工具面板、自检
-companion.py        可选的本地工具桥（stdlib，仅回环）
+companion.py        可选的本地工具桥（stdlib，仅回环；外部工具 + Web 扫描）
 ```
 
 ## 与开源工具的关系
@@ -301,6 +312,8 @@ companion.py        可选的本地工具桥（stdlib，仅回环）
 - Crypto：RSA 不做 Coppersmith/LLL、加密 PEM、DSA/ECC；PRNG 恢复（LCG/MT19937）与哈希长度扩展未做。分解类攻击受迭代上限约束（rho ≤ 200000 步、p−1 B = 10000、Fermat ≤ 100000 步），超出会在尝试里明确标失败。
 
 ## 版本
+
+v1.4.0（2026-12-23）— Web 扫描：新顶层「Web 扫描」页（目录扫描 + 端口扫描，走本机 companion 的 /api/scan/start|status|stop，带进度与停止）；字典三档（常用内置 / 全部读本机 dirsearch 字典 / 自定义粘贴或上传）；软 404 基准过滤、附加后缀、服务名与 banner。companion 单测 26 项，Node 回归 618 项，浏览器自检 167 项，Edge CDP 冒烟通过。
 
 v1.3.0（2026-12-23）— Crypto 工具箱：新增「Crypto 求解」模式（RSA 工具箱自动攻击 + 多组共模 / 广播 / 共享素因子 + PEM 解析；古典求解：维吉尼亚自动、单表替换爬山、凯撒 / 仿射 / 栅栏穷举；XOR 破解：单字节 / 重复密钥 / crib-drag）；「加密 / 解密」新增 Beaufort、自动密钥（Autokey）、希尔 3×3。Node 回归 618 项，浏览器自检 167 项，Edge CDP 冒烟通过。
 

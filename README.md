@@ -1,4 +1,4 @@
-# misc-dashouzi · misc大手子 v1.3.0
+# misc-dashouzi · misc大手子 v1.4.0
 
 **English** · [中文](README.zh-CN.md)
 
@@ -61,6 +61,11 @@ One rule runs through all six: **declared quantity ≠ actual quantity**.
 - **XOR**: single-byte auto, repeating-key auto (normalized Hamming key-length ranking), crib-drag known-plaintext; input as UTF-8 / hex / Base64 / local file
 - Beaufort, Autokey and 3×3 Hill were added to the cipher tool
 
+**Web scanning** — the "Web 扫描" tab (runs inside the local companion; the HTML itself stays offline), two sub-pages:
+- **Directory scan** (dirsearch-style): target URL, dictionary (common = 377 built-in paths / full = reads the local dirsearch `db/dicc.txt` at runtime / custom = paste or upload a `.txt`), optional extra extensions, threads, timeout, soft-404 baseline filter; results show status, size, time and redirect Location; progress bar and stop
+- **Port scan**: host, presets (80 common ports / 1–1024 / 1–65535 / custom ranges), threads, timeout; TCP connect, open ports with service name and banner
+- Companion endpoints `/api/scan/start|status|stop`; `/api/status` now reports `scan` info (common ports, dictionary availability)
+
 **Everything else** — font tables (sfnt), SQLite B-tree row scanning (UTF-8/UTF-16, overflow pages, `sqlite-rows.txt`), Git loose objects and packfiles (OFS_DELTA + REF_DELTA via SHA-1 index, including bases stored later), ELF/PE/Mach-O sections and overlays, Windows shortcuts (LNK), zero-width / Unicode-Tag / variation-selector steganography, recursive analysis with SHA-256 dedup, batch of 50 files, Markdown report export (full / brief / WP template).
 
 ## UI highlights
@@ -91,6 +96,7 @@ The optional `companion.py` bridge is **not required**. What used to need extern
 - **No upload**: everything happens in the browser.
 - **Limits**: 32 MB upload, 50 files per batch, recursion depth 3 (64 files), pixel cap 6M (configurable to 20M), 4M audio samples scanned, 100k packets / 8 MB per stream in PCAP. Every limit that truncates something says so in the findings — no silent cuts.
 - **Not supported**: JPEG DCT steganography (steghide/outguess/F5), password cracking, WebP pixel decoding (TIFF baseline is supported), GIF frame compositing (per-frame decode is supported), skewed/perspective barcodes.
+- **Web scanning needs the companion and the network**: only the Web scan tab sends traffic, and only through the companion (loopback + token). Use it on targets you are authorized to test.
 - **Crypto limits**: RSA does no Coppersmith/LLL, encrypted PEM, DSA/ECC; PRNG recovery (LCG/MT19937) and hash length extension are not implemented. Factoring attacks are iteration-capped (rho ≤ 200000, p−1 B = 10000, Fermat ≤ 100000) and report the failure explicitly when exceeded.
 
 ## Optional companion (steghide / bkcrack)
@@ -145,7 +151,8 @@ src/80-ui.js        UI, viewer, node editor, self-test
 
 | Version | Date | Highlights |
 |---|---|---|
-| **1.3.0** | 2026-12-23 | Crypto toolbox: RSA attacks + PEM + multi-row (common modulus / broadcast / shared factor), classical solvers, XOR cracking; Beaufort / Autokey / Hill 3×3 |
+| **1.4.0** | 2026-12-23 | Web scan tab: dirsearch-style directory scan (common / local dirsearch dict / custom wordlist, soft-404 filter) and TCP port scan (service + banner), run by the companion with progress and stop |
+| 1.3.0 | 2026-12-23 | Crypto toolbox: RSA attacks + PEM + multi-row (common modulus / broadcast / shared factor), classical solvers, XOR cracking; Beaufort / Autokey / Hill 3×3 |
 | 1.2.1 | 2026-11-29 | Manual bit-plane LSB combos, product branching, cipher tool (classical / XOR / AES-GCM/CBC/CTR, OpenSSL enc PBKDF2), hex viewer |
 | **1.1.0** | 2026-11-19 | Codec toolbox (custom Base alphabets, brute force), PSD/SQLite/Git/FLAC/ISO9660/MP4/Java/PCX/TIFF, XZ/LZMA2 (multi-block, Delta, x86 BCJ, CRC32/64/SHA-256), Mach-O incl. fat_arch_64 |
 | **1.0.0** | 2026-11-10 | First stable release. Feature freeze; wallpaper removed from the build; MIT license |
