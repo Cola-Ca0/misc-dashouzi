@@ -6,6 +6,10 @@
   "13-lzma.js",
   "14-qr.js",
   "15-bar.js",
+  "16-rsa.js",
+  "17-quadgrams.js",
+  "18-classic.js",
+  "19-xor.js",
   "20-png.js",
   "30-jpeg.js",
   "40-bmp.js",
@@ -24,5 +28,5 @@
   "76-changelog.js",
   "78-nodes.js"
  ],
- "version": "1.2.1"
+ "version": "1.3.0"
 }

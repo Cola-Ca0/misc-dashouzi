@@ -1934,6 +1934,75 @@ def fixture_lzma_unknown_text():
     return _lzma_unknown(b"flag{lzma_probe_full_decode}\n" * 3000)
 
 
+# ---------- RSA PEM fixtures（纯 stdlib 的极简 DER 编码） ----------
+RSA_FIX_P, RSA_FIX_Q, RSA_FIX_E = 1000000007, 1000000009, 65537
+
+
+def _rsa_fix_params():
+    p, q, e = RSA_FIX_P, RSA_FIX_Q, RSA_FIX_E
+    n = p * q
+    d = pow(e, -1, (p - 1) * (q - 1))
+    return p, q, e, n, d, d % (p - 1), d % (q - 1), pow(q, -1, p)
+
+
+def _der_len(n):
+    if n < 0x80:
+        return bytes([n])
+    b = n.to_bytes((n.bit_length() + 7) // 8, 'big')
+    return bytes([0x80 | len(b)]) + b
+
+
+def _der_tlv(tag, content):
+    return bytes([tag]) + _der_len(len(content)) + content
+
+
+def _der_int(x):
+    b = x.to_bytes(max(1, (x.bit_length() + 7) // 8), 'big')
+    if b[0] & 0x80:
+        b = b'\x00' + b
+    return _der_tlv(0x02, b)
+
+
+def _der_seq(*items):
+    return _der_tlv(0x30, b''.join(items))
+
+
+def _pem_wrap(label, der):
+    b64 = base64.b64encode(der).decode()
+    lines = [b64[i:i + 64] for i in range(0, len(b64), 64)]
+    return ('-----BEGIN %s-----\n' % label + '\n'.join(lines) + '\n-----END %s-----\n' % label).encode()
+
+
+_RSA_ALG_ID = _der_seq(_der_tlv(0x06, bytes([0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01])), _der_tlv(0x05, b''))
+
+
+def _rsa_pkcs1_private_der():
+    p, q, e, n, d, dp, dq, qinv = _rsa_fix_params()
+    return _der_seq(_der_int(0), _der_int(n), _der_int(e), _der_int(d),
+                    _der_int(p), _der_int(q), _der_int(dp), _der_int(dq), _der_int(qinv))
+
+
+def _rsa_pkcs1_public_der():
+    p, q, e, n, d, dp, dq, qinv = _rsa_fix_params()
+    return _der_seq(_der_int(n), _der_int(e))
+
+
+def fixture_rsa_pkcs1_private():
+    return _pem_wrap('RSA PRIVATE KEY', _rsa_pkcs1_private_der())
+
+
+def fixture_rsa_pkcs1_public():
+    return _pem_wrap('RSA PUBLIC KEY', _rsa_pkcs1_public_der())
+
+
+def fixture_rsa_spki_public():
+    return _pem_wrap('PUBLIC KEY', _der_seq(_RSA_ALG_ID, _der_tlv(0x03, b'\x00' + _rsa_pkcs1_public_der())))
+
+
+def fixture_rsa_pkcs8_private():
+    return _pem_wrap('PRIVATE KEY', _der_seq(_der_int(0), _RSA_ALG_ID, _der_tlv(0x04, _rsa_pkcs1_private_der())))
+
+
 FIXTURES = [
     ("second_stream.png", fixture_second_stream, ["第二条 zlib 流", "flag{second_stream_lsb}"]),
     ("bad_crc_height.png", fixture_bad_crc_height, ["IHDR 宽高可能被改过"]),
@@ -2067,6 +2136,10 @@ FIXTURES = [
     ("qr_flag_rot.png", fixture_qr_rot, ["二维码", "flag{qr_builtin}"]),
     ("lzma_unknown_binary.bin", fixture_lzma_unknown_binary, ["文件内发现 LZMA 流"]),
     ("lzma_unknown_text.bin", fixture_lzma_unknown_text, ["已解压", "flag{lzma_probe_full_decode}"]),
+    ("rsa_pkcs1_private.pem", fixture_rsa_pkcs1_private, []),
+    ("rsa_pkcs1_public.pem", fixture_rsa_pkcs1_public, []),
+    ("rsa_spki_public.pem", fixture_rsa_spki_public, []),
+    ("rsa_pkcs8_private.pem", fixture_rsa_pkcs8_private, []),
 ]
 
 
@@ -2109,6 +2182,7 @@ def background_css():
 # 新增模块只改这一处（build.py 会把它写进 tests/modules.json）。
 CORE_MODULES = [
     "00-util.js", "10-inflate.js", "12-encode.js", "13-lzma.js", "14-qr.js", "15-bar.js",
+    "16-rsa.js", "17-quadgrams.js", "18-classic.js", "19-xor.js",
     "20-png.js", "30-jpeg.js", "40-bmp.js", "50-formats.js", "52-carrier.js", "53-pdf.js",
     "55-archives.js", "60-scan.js", "61-drawn.js", "62-audio.js", "64-pcap.js", "65-diff.js",
     "66-spectrum.js", "70-analyze.js", "75-companion.js", "76-changelog.js", "78-nodes.js",

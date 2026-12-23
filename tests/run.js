@@ -1772,6 +1772,142 @@ console.log('\n== LZMA 探针回归 ==');
   check('文本 LZMA 探针通过后全解', txt.calls.length === 2 && txt.calls[0] === 64 * 1024 && txt.calls[1] > 64 * 1024, JSON.stringify(txt.calls));
   check('全解后 flag 被收录', M.flags(txt.r).indexOf('flag{lzma_probe_full_decode}') >= 0, M.flags(txt.r).join(','));
 }
+
+console.log('\n== Crypto 工具箱 ==');
+{
+  // BigInt 数学
+  check('bmodPow 2^10 mod 1000', M.bmodPow(2n, 10n, 1000n) === 24n);
+  {
+    const eg = M.begcd(48n, 18n);
+    check('bgcd / begcd', M.bgcd(48n, 18n) === 6n && eg.g === 6n && 48n * eg.x + 18n * eg.y === 6n);
+  }
+  check('bmodInv', M.bmodInv(17n, 3120n) === 2753n && M.bmodInv(2n, 4n) === null);
+  check('bisqrt', M.bisqrt(0n) === 0n && M.bisqrt(15n) === 3n && M.bisqrt(16n) === 4n && M.bisqrt(1000000016000000063n) === 1000000007n);
+  check('biroot', M.biroot(27n, 3) === 3n && M.biroot(26n, 3) === 2n && M.biroot(16n, 4) === 2n && M.biroot(15n, 4) === 1n);
+  check('bisProbablePrime', M.bisProbablePrime(1000003n) && !M.bisProbablePrime(1000001n) && M.bisProbablePrime(2n) && !M.bisProbablePrime(1n));
+  check('parseBigInt', M.parseBigInt(' 1_000 ') === 1000n && M.parseBigInt('0x10') === 16n && M.parseBigInt('') === null);
+  let badInt = false;
+  try { M.parseBigInt('12x', 'n'); } catch (e) { badInt = true; }
+  check('parseBigInt 拒绝非法字符', badInt);
+
+  // RSA 单组自动求解
+  const rs1 = M.rsaSolve({ n: '3233', e: '17', c: '2790' });
+  check('RSA 自动求解：小 n 试除', rs1.ok && rs1.found.m === '65' && rs1.found.d === '2753' && rs1.found.text === 'A'
+    && new Set([rs1.found.p, rs1.found.q]).has('53') && new Set([rs1.found.p, rs1.found.q]).has('61'),
+    JSON.stringify(rs1.found));
+  const rsHex = M.rsaSolve({ n: '0xCA1', e: '0x11', c: '0xAE6' });
+  check('RSA 自动求解：hex 输入', rsHex.ok && rsHex.found.m === '65');
+  const rsFermat = M.rsaSolve({ n: '1000000016000000063', e: '65537', c: '314174733759806643' });
+  check('RSA Fermat 分解', rsFermat.ok && rsFermat.found.m === '123456789' && rsFermat.found.p === '1000000007'
+    && rsFermat.found.d === '648946405777194593', JSON.stringify(rsFermat.found));
+  const rsKnown = M.rsaSolve({ n: '3233', e: '17', p: '61', c: '2790' });
+  check('RSA 已知 p 求 d', rsKnown.ok && rsKnown.found.m === '65' && rsKnown.found.q === '53');
+  const rsBadP = M.rsaSolve({ n: '3233', e: '17', p: '7' });
+  check('RSA 错误 p 会明确报失败', rsBadP.attempts.some(a => a.id === 'known-pq' && a.status === 'failed'));
+  const rsDp = M.rsaSolve({
+    n: '5316911983141458378260344254683063767', e: '65537', dp: '1528808008245013601',
+    c: '3457899157136708053277358249324713488'
+  });
+  check('RSA dp 泄露', rsDp.ok && rsDp.found.m === '31337' && rsDp.found.p === '2305843009213694569', JSON.stringify(rsDp.found));
+  const rsSmallE = M.rsaSolve({
+    n: '3351951982485649274893506249551461531869841455148098344430890360930441007791887658979009428132200523513028802896045216493681482964185455913299224461489611',
+    e: '3',
+    c: '710289350683834719036028385119422721350412272214915004540951281088411529843883985989661904061166871875668248521493961827189197157'
+  });
+  check('RSA 小 e 开方', rsSmallE.ok && rsSmallE.found.text === 'flag{small_e_root}');
+  const rsWiener = M.rsaSolve({
+    n: '5316911983141997839455721847115074713', e: '4915251078894031873731741915962964601',
+    c: '4081827804387168539481967566588157152'
+  });
+  check('RSA Wiener', rsWiener.ok && rsWiener.found.d === '268447801' && rsWiener.found.m === '424242');
+  const rsPrime = M.rsaSolve({ n: '1000003', e: '65537', c: '891708' });
+  check('RSA n 为素数', rsPrime.ok && rsPrime.found.d === '310085' && rsPrime.found.m === '12345');
+
+  // PEM
+  const pem = name => fs.readFileSync(path.join(__dirname, 'fixtures', name), 'utf8');
+  const pkSpki = M.rsaParsePem(pem('rsa_spki_public.pem'));
+  check('PEM SPKI 公钥', pkSpki.kind === 'spki' && pkSpki.n === '1000000016000000063' && pkSpki.e === '65537');
+  const pkPub = M.rsaParsePem(pem('rsa_pkcs1_public.pem'));
+  check('PEM PKCS#1 公钥', pkPub.kind === 'pkcs1-public' && pkPub.n === '1000000016000000063');
+  const pkPriv = M.rsaParsePem(pem('rsa_pkcs1_private.pem'));
+  check('PEM PKCS#1 私钥', pkPriv.kind === 'pkcs1-private' && pkPriv.d === '648946405777194593' && pkPriv.p === '1000000007');
+  const pk8 = M.rsaParsePem(pem('rsa_pkcs8_private.pem'));
+  check('PEM PKCS#8 私钥', pk8.kind === 'pkcs8' && pk8.d === '648946405777194593');
+  const rsPem = M.rsaSolve({ pem: pem('rsa_pkcs1_private.pem'), c: '314174733759806643' });
+  check('RSA 从 PEM 私钥解密', rsPem.ok && rsPem.found.m === '123456789', JSON.stringify(rsPem.found));
+  let encPemBad = false;
+  try { M.rsaParsePem('-----BEGIN ENCRYPTED PRIVATE KEY-----\nAAAA\n-----END ENCRYPTED PRIVATE KEY-----'); } catch (e) { encPemBad = /加密/.test(e.message); }
+  check('加密 PEM 明确拒绝', encPemBad);
+  let badPem = false;
+  try { M.rsaParsePem('not a pem'); } catch (e) { badPem = true; }
+  check('非 PEM 明确报错', badPem);
+
+  // 多组攻击
+  const multiCommon = M.rsaMultiSolve([
+    '28948022309329048855892746252171977035457357953649095264099812777513143250111 3 103538137880769142555857637236917479218920095760919834251354689190433344',
+    '28948022309329048855892746252171977035457357953649095264099812777513143250111 17 21026836168661430920858471451193203764621314544711617981425756802987832337125'
+  ].join('\n'));
+  check('RSA 共模攻击', multiCommon.found.length === 2 && multiCommon.found[0].text === 'common_mod'
+    && multiCommon.attempts.some(a => a.id === 'common' && a.status === 'success'));
+  const multiBroadcast = M.rsaMultiSolve([
+    '28948022309329048855892746252342118162771236643425936096358886657028388350301 3 18118514959394118433076083582747591889391802545150537836959485022713478846792',
+    '28948022309329048855892746626486537315058712933597054456728801109490097997003 3 14347354525548313116496135168996131296623951975963209472746030995119936491515',
+    '28948022309329048855893129376227334654722203512864806280658891256018630680749 3 17158076811255336624043873376605645007139786493638079891819726361762567904994'
+  ].join('\n'));
+  check('RSA 广播攻击', multiBroadcast.found.length === 3 && multiBroadcast.found[0].text === 'broadcast_attack!');
+  const multiShared = M.rsaMultiSolve([
+    '5316911983139666134111316800014783781 65537 4016613420952193710340161698076292248',
+    '5316911983139668518352988326974469739 65537 1509570048553636381504327131281057792'
+  ].join('\n'));
+  check('RSA 共享素因子', multiShared.found.length === 2 && multiShared.found[0].m === '999'
+    && multiShared.found[0].p === '2305843009213694087');
+
+  // 古典求解
+  const vigCT = 'Tx iof elq prdx at gtqqg, ve amg gsi icedx at gtqqg, ve amg gsi mur zj iwfosy, wg hee hup ess bq jacytwtbrdw, uh jlw fvr ptaqu zj nsytir, wg hee hup ibcps sr wanvqrhwmfm, ve amg gsi esndsz cs Wmsvg, tx iof elq grlwab bq Hmfxyieg, ve amg gsi edetrs cs ssbs, ve amg gsi iwaeid cs oiedntv.';
+  const vigRes = M.classicSolve('vigenere', { text: vigCT });
+  check('维吉尼亚自动求解', vigRes.candidates[0].key === 'LEMON' && vigRes.candidates[0].text.startsWith('It was the best of times'),
+    vigRes.candidates[0].key + ' ' + vigRes.candidates[0].text.slice(0, 30));
+  const subCT = 'PE IQY EKT MTYE XG EPBTY, PE IQY EKT IXRYE XG EPBTY, PE IQY EKT QFT XG IPYZXB, PE IQY EKT QFT XG GXXSPYKOTYY, PE IQY EKT TNXJK XG MTSPTG, PE IQY EKT TNXJK XG POJRTZVSPED, PE IQY EKT YTQYXO XG SPFKE, PE IQY EKT YTQYXO XG ZQRLOTYY, PE IQY EKT YNRPOF XG KXNT, PE IQY EKT IPOETR XG ZTYNQPR.';
+  const subTrue = 'IT WAS THE BEST OF TIMES, IT WAS THE WORST OF TIMES, IT WAS THE AGE OF WISDOM, IT WAS THE AGE OF FOOLISHNESS, IT WAS THE EPOCH OF BELIEF, IT WAS THE EPOCH OF INCREDULITY, IT WAS THE SEASON OF LIGHT, IT WAS THE SEASON OF DARKNESS, IT WAS THE SPRING OF HOPE, IT WAS THE WINTER OF DESPAIR.';
+  const subRes = M.classicSolve('substitution', { text: subCT });
+  check('单表替换爬山', subRes.candidates[0].text === subTrue, subRes.candidates[0].text.slice(0, 60));
+  const caeRes = M.classicSolve('caesar', { text: 'PA DHZ AOL ILZA VM APTLZ' });
+  check('凯撒穷举', caeRes.candidates[0].key === '7' && caeRes.candidates[0].text === 'IT WAS THE BEST OF TIMES');
+  const affRes = M.classicSolve('affine', { text: 'WZ OIU ZRC NCUZ AH ZWQCU, WZ OIU ZRC OAPUZ AH ZWQCU' });
+  check('仿射穷举', affRes.candidates[0].key === '5,8' && affRes.candidates[0].text.startsWith('IT WAS THE BEST OF TIMES'));
+  const railCT = 'Iaheoi,   sfm wtaoimtsee ln,   cfl,   cfcuytsea Lttsea Dn,   ioo wtwefsrtwstebs ftms twstewrto ie,i a h g fwso,i a h g ffoihes twsteeoho eif twsteeoho nrdlt,i a h esno ih,i a h esno akes twstesrn fhp,i a h itro epi.   t eiaho tstsee d wtaoossiahp beiahp iei wtsofg wtsofrsiahpg etsen da';
+  const railRes = M.classicSolve('rail-fence', { text: railCT });
+  check('栅栏穷举', railRes.candidates[0].key === '3' && railRes.candidates[0].text.startsWith('It was the best of times'),
+    railRes.candidates[0].key + ' ' + railRes.candidates[0].text.slice(0, 40));
+  let shortVig = false;
+  try { M.classicSolve('vigenere', { text: 'ab' }); } catch (e) { shortVig = true; }
+  check('维吉尼亚拒绝过短密文', shortVig);
+
+  // XOR
+  const pt = 'It was the best of times, it was the worst of times, it was the age of wisdom, it was the age of foolishness.';
+  const xb = new TextEncoder().encode(pt);
+  const xs = M.xorSolve('single', { bytes: Uint8Array.from(xb, b => b ^ 0x42) });
+  check('XOR 单字节自动', xs.candidates[0].key === 0x42 && xs.candidates[0].text === pt);
+  const rk = [0x49, 0x43, 0x45];
+  const xr = M.xorSolve('repeating', { bytes: Uint8Array.from(xb, (b, i) => b ^ rk[i % 3]) });
+  check('XOR 重复密钥自动', xr.candidates[0].keyHex === '494345' && xr.candidates[0].text === pt,
+    xr.candidates[0].keyHex + ' ' + xr.candidates[0].text.slice(0, 20));
+  const xfk = 'flag{xor_single_byte_test}';
+  const xf = M.xorSolve('single', { bytes: Uint8Array.from(new TextEncoder().encode(xfk), b => b ^ 0x5a) });
+  check('XOR 单字节命中 flag', xf.candidates[0].key === 0x5a && xf.candidates[0].text === xfk);
+  const xk = new TextEncoder().encode('SECRET');
+  const xct = Uint8Array.from(xb, (b, i) => b ^ xk[i % xk.length]);
+  const xc = M.xorSolve('crib', { bytes: xct, crib: 'the best' });
+  check('XOR crib-drag', xc.candidates.some(c => c.keyAscii === 'SECRET' && c.text.startsWith('It was the best')),
+    JSON.stringify(xc.candidates.slice(0, 2).map(c => [c.offset, c.keyAscii])));
+  const xh = M.xorSolve('single', { text: Buffer.from(Uint8Array.from(xb, b => b ^ 0x42)).toString('hex'), format: 'hex' });
+  const xb64 = M.xorSolve('single', { text: Buffer.from(Uint8Array.from(xb, b => b ^ 0x42)).toString('base64'), format: 'base64' });
+  check('XOR 支持 Hex / Base64 输入', xh.candidates[0].key === 0x42 && xb64.candidates[0].key === 0x42);
+  let shortCrib = false;
+  try { M.xorSolve('crib', { bytes: xct, crib: 'x' }); } catch (e) { shortCrib = true; }
+  check('crib 过短报错', shortCrib);
+}
+
 async function checkAsyncFeatures() {
   console.log('\n== PNG 产物与密码工具 ==');
   const query = Buffer.from('ABAB');
@@ -1789,13 +1925,23 @@ async function checkAsyncFeatures() {
     ['affine', '5,8', 'AFFINE CIPHER', 'IHHWVC SWFRCP'],
     ['rail-fence', '3', 'WEAREDISCOVEREDFLEEATONCE', 'WECRLTEERDSOEEFEAOCAIVDEN'],
     ['columnar', 'ZEB', 'ABCDEFg', 'CFBEADg'],
-    ['hill', '3,3,2,5', 'HELP', 'HIAT']
+    ['hill', '3,3,2,5', 'HELP', 'HIAT'],
+    ['beaufort', 'FORTIFICATION', 'DEFENDTHEEASTWALLOFTHECASTLE', 'CKMPVCPVWPIWUJOGIUAPVWRIWUUK'],
+    ['autokey', 'QUEENLY', 'ATTACKATDAWN', 'QNXEPVYTWTWP']
   ];
   for (const [algorithm, key, text, ciphertext] of vectors) {
     const enc = await M.cipherApply({ algorithm, key, text, direction: 'encrypt' });
     const dec = await M.cipherApply({ algorithm, key, text: ciphertext, direction: 'decrypt' });
     check(`${algorithm} 固定向量及往返`, enc.text === ciphertext && dec.text === text);
   }
+  const hill3 = '6,24,1,13,16,10,20,17,15';
+  const hill3Enc = await M.cipherApply({ algorithm: 'hill', key: hill3, text: 'ACT', direction: 'encrypt' });
+  const hill3Dec = await M.cipherApply({ algorithm: 'hill', key: hill3, text: 'POH', direction: 'decrypt' });
+  const hill3Long = await M.cipherApply({ algorithm: 'hill', key: hill3, text: 'HELLOWORLD', direction: 'encrypt' });
+  const hill3Back = await M.cipherApply({ algorithm: 'hill', key: hill3, text: hill3Long.text, direction: 'decrypt' });
+  check('希尔 3×3 固定向量与往返', hill3Enc.text === 'POH' && hill3Dec.text === 'ACT' && hill3Back.text.startsWith('HELLOWORLD'),
+    hill3Enc.text + ' / ' + hill3Dec.text + ' / ' + hill3Back.text);
+  check('railFence 已导出', typeof M.railFence === 'function' && M.railFence('WECRLTEERDSOEEFEAOCAIVDEN', 3, true) === 'WEAREDISCOVEREDFLEEATONCE');
   const playfair = { algorithm: 'playfair', key: 'PLAYFAIR EXAMPLE' };
   const playfairEncrypted = await M.cipherApply({ ...playfair, direction: 'encrypt', text: 'Hide the gold in the tree stump' });
   const playfairDecrypted = await M.cipherApply({ ...playfair, direction: 'decrypt', text: 'BMODZBXDNABEKUDMUIXMMOUVIF' });
