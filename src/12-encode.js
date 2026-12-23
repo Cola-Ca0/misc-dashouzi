@@ -933,7 +933,7 @@
 
   const CIPHER_MAX_BYTES = 4 * 1024 * 1024;
   const CIPHER_MAX_OVERHEAD = 40; // enc 文件头、盐和 CBC 填充
-  const CLASSIC_CIPHERS = ['caesar', 'vigenere', 'affine', 'rail-fence', 'columnar', 'playfair', 'hill'];
+  const CLASSIC_CIPHERS = ['caesar', 'vigenere', 'affine', 'rail-fence', 'columnar', 'playfair', 'hill', 'beaufort', 'autokey'];
   const AES_MODES = ['AES-GCM', 'AES-CBC', 'AES-CTR'];
   const LETTERS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
   const SALTED_HEADER = utf8Bytes('Salted__');
@@ -1021,21 +1021,55 @@
     return out;
   }
 
-  function hill(text, key, decrypt) {
-    if (!/^[+-]?\d{1,9}(?:\s*,\s*[+-]?\d{1,9}){3}$/.test(key)) throw new Error('希尔密钥格式为 a,b,c,d');
-    let [a, b, c, d] = key.split(',').map(n => mod26(Number(n)));
-    const inv = inverse26(a * d - b * c);
+  function invertMatrix26(m) {
+    const n = m.length;
+    if (n === 2) {
+      const det = mod26(m[0][0] * m[1][1] - m[0][1] * m[1][0]);
+      const inv = inverse26(det);
+      if (!inv) throw new Error('密钥矩阵行列式须与 26 互质');
+      return [[mod26(inv * m[1][1]), mod26(-inv * m[0][1])], [mod26(-inv * m[1][0]), mod26(inv * m[0][0])]];
+    }
+    const det = mod26(
+      m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) -
+      m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0]) +
+      m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]));
+    const inv = inverse26(det);
     if (!inv) throw new Error('密钥矩阵行列式须与 26 互质');
-    if (decrypt) [a, b, c, d] = [inv * d, -inv * b, -inv * c, inv * a];
+    const cof = (r, c) => {
+      const rows = [0, 1, 2].filter(i => i !== r);
+      const cols = [0, 1, 2].filter(j => j !== c);
+      const minor = m[rows[0]][cols[0]] * m[rows[1]][cols[1]] - m[rows[0]][cols[1]] * m[rows[1]][cols[0]];
+      return (r + c) % 2 ? -minor : minor;
+    };
+    const out = [[0, 0, 0], [0, 0, 0], [0, 0, 0]];
+    for (let r = 0; r < 3; r++) for (let c = 0; c < 3; c++) out[r][c] = mod26(inv * cof(c, r));
+    return out;
+  }
+
+  function hill(text, key, decrypt) {
+    const parts = String(key).trim().split(/\s*,\s*/);
+    if (!(parts.length === 4 || parts.length === 9) || parts.some(x => !/^[+-]?\d{1,9}$/.test(x))) {
+      throw new Error('希尔密钥格式为 a,b,c,d（2×2）或 9 个数（3×3）');
+    }
+    const nums = parts.map(n => mod26(Number(n)));
+    const dim = Math.sqrt(nums.length);
+    let M = [];
+    for (let r = 0; r < dim; r++) M.push(nums.slice(r * dim, r * dim + dim));
+    if (decrypt) M = invertMatrix26(M);
     let s = text.replace(/[^a-z]/gi, '').toUpperCase();
-    if (s.length % 2) {
-      if (decrypt) throw new Error('2×2 希尔密文须有偶数字母');
-      s += 'X';
+    if (s.length % dim) {
+      if (decrypt) throw new Error(`${dim}×${dim} 希尔密文长度须为 ${dim} 的倍数`);
+      s += 'X'.repeat(dim - (s.length % dim));
     }
     let out = '';
-    for (let i = 0; i < s.length; i += 2) {
-      const x = s.charCodeAt(i) - 65, y = s.charCodeAt(i + 1) - 65;
-      out += LETTERS[mod26(a * x + b * y)] + LETTERS[mod26(c * x + d * y)];
+    for (let i = 0; i < s.length; i += dim) {
+      const v = [];
+      for (let j = 0; j < dim; j++) v.push(s.charCodeAt(i + j) - 65);
+      for (let r = 0; r < dim; r++) {
+        let sum = 0;
+        for (let c = 0; c < dim; c++) sum += M[r][c] * v[c];
+        out += LETTERS[mod26(sum)];
+      }
     }
     return out;
   }
@@ -1067,6 +1101,29 @@
         const a = key.toUpperCase();
         let i = 0;
         transform = n => mod26(n + direction * (a.charCodeAt(i++ % a.length) - 65));
+        break;
+      }
+      case 'beaufort': {
+        if (!/^[a-z]{1,1024}$/i.test(key)) throw new Error('Beaufort 密钥须为英文字母');
+        const a = key.toUpperCase();
+        let i = 0;
+        // 标准 Beaufort：C = K − P；自反，加解密同式
+        transform = n => mod26(a.charCodeAt(i++ % a.length) - 65 - n);
+        break;
+      }
+      case 'autokey': {
+        if (!/^[a-z]{1,1024}$/i.test(key)) throw new Error('自动密钥种子须为英文字母');
+        const ks = Array.from(key.toUpperCase(), c => c.charCodeAt(0) - 65);
+        const plain = [];
+        let i = 0;
+        // 密钥流 = 种子 + 明文本身；i ≥ 种子长后取已恢复的明文
+        transform = n => {
+          const k = i < ks.length ? ks[i] : plain[i - ks.length];
+          const v = decrypt ? mod26(n - k) : mod26(n + k);
+          plain.push(decrypt ? v : n);
+          i++;
+          return v;
+        };
         break;
       }
       case 'affine': {
@@ -1201,6 +1258,6 @@
     urlEncode, htmlEncode, unicodeEncode, unicodeDecode, morseEncode, morseDecode,
     baconEncode, baconDecode, a1z26Encode, a1z26Decode, binEncode, binDecode,
     octEncode, octDecode, decEncode, decDecode, baseCustomEncode, baseCustomDecode,
-    CODEC_OPS, codecApply, bruteDecode, CIPHER_MAX_BYTES, CIPHER_MAX_OVERHEAD, CLASSIC_CIPHERS, AES_MODES, cipherApply, letterStatistics, MORSE_A, MORSE_REV
+    CODEC_OPS, codecApply, bruteDecode, CIPHER_MAX_BYTES, CIPHER_MAX_OVERHEAD, CLASSIC_CIPHERS, AES_MODES, cipherApply, letterStatistics, MORSE_A, MORSE_REV, railFence
   });
 })(typeof globalThis !== 'undefined' ? globalThis : this);
