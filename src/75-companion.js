@@ -173,6 +173,7 @@
     { group: 'steghide', label: '查看信息', cmd: 'steghide info -p "" "<FILE>"' },
     { group: 'steghide', label: '提取（带口令）', cmd: 'steghide extract -sf "<FILE>" -p "<PASSWORD>" -f', note: 'steghide 的算法只能靠外部程序；工具内做的是 LSB 穷举。' },
     { group: 'bkcrack', label: '列出 ZIP 条目', cmd: 'bkcrack -L "<FILE>"', note: BUILTIN + 'ZIP 结构面板' },
+    { group: 'upx', label: 'UPX 脱壳', cmd: 'upx -d -o unpacked.bin "<FILE>"', note: '「逆向分析」页已内置一键脱壳（需 companion 0.9.0 与本机 upx.exe）；这条是手动备用' },
     { group: 'zbarimg', label: '二维码/条码', cmd: 'zbarimg -q --raw "<FILE>"', note: BUILTIN + '分析时自动识别二维码与一维条码（EAN/Code128/Code39）' },
     {
       group: 'bkcrack', label: '已知明文攻击',

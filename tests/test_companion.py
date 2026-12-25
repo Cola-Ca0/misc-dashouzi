@@ -74,6 +74,17 @@ class CompanionUnit(unittest.TestCase):
         self.assertEqual(len(ids), len(set(ids)))
         self.assertEqual(len(specs), len(companion.ACTIONS))
 
+    def test_upx_command_and_resolve(self):
+        argv, mode, _ = companion.build_command("upx.unpack", "/tmp/a.exe", {})
+        self.assertEqual(argv, ["-d", "-o", "upx-unpacked.bin", "/tmp/a.exe"])
+        self.assertEqual(mode, "files")
+        self.assertIn("upx", companion.TOOL_NAMES)
+        with tempfile.TemporaryDirectory() as td:
+            fake = Path(td) / "my-upx.exe"
+            fake.write_bytes(b"x")
+            with mock.patch.dict(os.environ, {"MDZ_UPX": str(fake)}):
+                self.assertEqual(companion.resolve_tool("upx")[0], str(fake))
+
     def test_lzma_decompress_builtin(self):
         blob = companion.lzma.compress(b"flag{lzma_builtin}", format=companion.lzma.FORMAT_ALONE)
         payload = b"\x00" * 37 + blob
@@ -136,6 +147,22 @@ class CompanionHTTP(unittest.TestCase):
         code, body = self.call("/api/status", token="wrong-token")
         self.assertEqual(code, 401)
         self.assertFalse(body["ok"])
+
+    def test_upx_unpack_action(self):
+        code, body = self.call("/api/run", self.run_payload("upx", "upx.unpack", data=b"PACKED", name="a.exe"))
+        self.assertEqual(code, 200)
+        self.assertEqual(body["exit"], 0)
+        names = [a["name"] for a in body["artifacts"]]
+        self.assertIn("upx-unpacked.bin", names)
+        art = next(a for a in body["artifacts"] if a["name"] == "upx-unpacked.bin")
+        self.assertTrue(base64.b64decode(art["b64"]).startswith(b"FAKE_UPX_UNPACKED\n"))
+        code, body = self.call("/api/run", self.run_payload("upx", "upx.unpack", data=b"FAKE_UPX_FAIL", name="b.exe"))
+        self.assertEqual(code, 200)
+        self.assertNotEqual(body["exit"], 0)
+        self.assertIn("CantUnpackException", body["stderr"])
+        self.assertEqual(body["artifacts"], [])
+        code, body = self.call("/api/run", self.run_payload("zsteg", "upx.unpack", data=b"x", name="c.exe"))
+        self.assertEqual(code, 400)
 
     def test_non_ascii_token_is_401(self):
         req = urllib.request.Request(

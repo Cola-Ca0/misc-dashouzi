@@ -41,7 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlparse
 
-VERSION = "0.8.0"
+VERSION = "0.9.0"
 MAX_BODY = 64 * 1024 * 1024
 MAX_RAW = 48 * 1024 * 1024
 MAX_OUTPUT = 4 * 1024 * 1024
@@ -51,7 +51,7 @@ MAX_ARTIFACT_FILES = 64
 MAX_PASSWORD = 256
 DEFAULT_TIMEOUT = 60
 
-TOOL_NAMES = ("zsteg", "binwalk", "exiftool", "steghide", "bkcrack", "zbarimg")
+TOOL_NAMES = ("zsteg", "binwalk", "exiftool", "steghide", "bkcrack", "zbarimg", "upx")
 ZSTEG_EXPRS = (
     "b1,rgb,lsb,xy",
     "b1,bgr,lsb,xy",
@@ -72,6 +72,7 @@ ACTIONS = {
     "steghide.extract": {"tool": "steghide", "mode": "files", "label": "steghide 提取"},
     "bkcrack.list": {"tool": "bkcrack", "mode": "text", "label": "bkcrack 列出 ZIP 条目"},
     "qr.decode": {"tool": "zbarimg", "mode": "text", "label": "zbarimg 二维码/条码"},
+    "upx.unpack": {"tool": "upx", "mode": "files", "label": "UPX 脱壳"},
     # 内置动作：不依赖任何外部程序，纯 Python 完成
     "lzma.decompress": {"tool": "builtin", "mode": "text", "label": "LZMA 解压（内置）"},
 }
@@ -190,9 +191,51 @@ def _cleanup_temp(td: str) -> None:
     shutil.rmtree(td, ignore_errors=True)
 
 
+def _upx_dirs() -> list[Path]:
+    """upx.exe 常见位置：companion 同目录 / 上一级 / 上级的 upx 子目录 / 本机 tools/RE/upx-*。"""
+    here = Path(__file__).resolve().parent
+    out = [
+        here / "upx.exe",
+        here / "upx" / "upx.exe",
+        here.parent / "upx.exe",
+        here.parent / "upx" / "upx.exe",
+    ]
+    re_dir = here.parent.parent / "RE"
+    try:
+        if re_dir.is_dir():
+            out.extend(sorted(re_dir.glob("upx-*/upx.exe")))
+            out.extend(sorted(re_dir.glob("upx*/upx.exe")))
+            tool_dir = re_dir / "UPX脱壳工具"
+            if tool_dir.is_dir():
+                out.extend(sorted(tool_dir.glob("**/upx.exe")))
+    except OSError:
+        pass
+    return out
+
+
 def resolve_tool(name: str, fake: bool = False) -> list[str] | None:
     if fake:
         return [sys.executable, os.path.abspath(__file__), "--fake-tool", name]
+    if name == "upx":
+        env = os.environ.get("MDZ_UPX")
+        if env:
+            p = Path(env)
+            try:
+                if p.is_file():
+                    return [str(p)]
+            except OSError:
+                pass
+        for exe in ("upx", "upx.exe"):
+            path = shutil.which(exe)
+            if path:
+                return [path]
+        for p in _upx_dirs():
+            try:
+                if p.is_file():
+                    return [str(p)]
+            except OSError:
+                continue
+        return None
     path = shutil.which(name)
     return [path] if path else None
 
@@ -260,6 +303,8 @@ def build_command(action: str, file_path: str, fields: dict) -> tuple[list[str],
         return ["-L", file_path], mode, action
     if action == "qr.decode":
         return ["-q", "--raw", file_path], mode, action
+    if action == "upx.unpack":
+        return ["-d", "-o", "upx-unpacked.bin", file_path], mode, action
     raise CompanionError("未知动作：" + str(action))
 
 
@@ -561,6 +606,22 @@ def _fake_tool_main(name: str, argv: list[str]) -> int:
         print("FAKE bkcrack -L")
         print("Index  Encryption  Method  Size  Name")
         return 0
+    if name == "upx":
+        if "-d" in argv and "-o" in argv:
+            out = argv[argv.index("-o") + 1]
+            src = argv[-1]
+            try:
+                data = Path(src).read_bytes()
+            except OSError:
+                data = b""
+            if b"FAKE_UPX_FAIL" in data:
+                sys.stderr.write("upx: fake: CantUnpackException: file is possibly modified/hacked/protected; take care!\n")
+                return 1
+            Path(out).write_bytes(b"FAKE_UPX_UNPACKED\n" + data[:64])
+            print("FAKE upx unpack")
+            return 0
+        sys.stderr.write("upx: fake: missing -d/-o\n")
+        return 1
     print("FAKE unknown tool", name, joined)
     return 1
 

@@ -63,6 +63,7 @@
         <button class="vtab" data-view="nodes">节点编辑器</button>
         <button class="vtab" data-view="web">Web 扫描</button>
         <button class="vtab" data-view="crack">压缩包破解</button>
+        <button class="vtab" data-view="re">逆向分析</button>
         <button class="vtab" data-view="about">版本说明</button>
       </div>
       <div class="spacer"></div>
@@ -437,6 +438,81 @@
         <span class="cp-note" id="crack-status" role="status">选择 ZIP 文件并配置攻击方式</span>
       </div>
       <div class="codec-results" id="crack-results"></div>
+    </div>
+
+    <div class="repane" id="pane-re" style="display:none">
+      <div class="codecbar">
+        <button class="mini" id="re-use-current" type="button">使用当前文件</button>
+        <button class="mini" id="re-pick" type="button">选择可执行文件…</button>
+        <input type="file" id="re-file" hidden>
+        <span class="cp-note" id="re-file-note" role="status">还没有载入可执行文件（PE / ELF / Mach-O）</span>
+        <span class="spacer"></span>
+        <span class="cp-note">只做静态分析，不运行样本</span>
+      </div>
+      <div class="re-card" id="re-upx-card" hidden>
+        <div class="codecbar">
+          <b id="re-upx-title">检测到 UPX 壳</b>
+          <span class="cp-note" id="re-upx-detail"></span>
+          <span class="spacer"></span>
+          <button class="btn mini primary" id="re-upx-run" type="button">UPX 脱壳</button>
+          <span class="cp-note" id="re-upx-note" role="status"></span>
+        </div>
+        <div class="cp-note" id="re-upx-manual"></div>
+      </div>
+      <div class="cp-note" id="re-action-note" role="status"></div>
+
+      <div class="codecbar" aria-label="逆向子页">
+        <button class="mini" id="re-sub-overview" type="button" aria-pressed="true">概览</button>
+        <button class="mini" id="re-sub-strings" type="button" aria-pressed="false">字符串</button>
+        <button class="mini" id="re-sub-disasm" type="button" aria-pressed="false">反汇编</button>
+        <span class="spacer"></span>
+        <span class="cp-note" id="re-sub-note"></span>
+      </div>
+
+      <div class="re-view" id="re-view-overview">
+        <div class="re-summary" id="re-summary"></div>
+        <div class="codecbar"><b>节 / 段</b><span class="cp-note">熵越接近 8 越可能是压缩/加密数据</span></div>
+        <div class="re-table-wrap" id="re-sections-wrap"><table class="re-table" id="re-sections"></table></div>
+        <div class="re-table-wrap" id="re-segments-wrap" hidden><table class="re-table" id="re-segments"></table></div>
+        <div class="re-cols">
+          <div>
+            <div class="codecbar"><b>导入</b><span class="cp-note" id="re-imports-note"></span></div>
+            <div class="re-list" id="re-imports"></div>
+          </div>
+          <div>
+            <div class="codecbar"><b>导出</b><span class="cp-note" id="re-exports-note"></span></div>
+            <div class="re-list" id="re-exports"></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="re-view" id="re-view-strings" hidden>
+        <div class="codecbar">
+          <label>过滤 <input id="re-str-filter" type="text" spellcheck="false" placeholder="文本或地址，如 flag / 0x402000" autocomplete="off"></label>
+          <span class="cp-note" id="re-str-note" role="status"></span>
+        </div>
+        <div class="re-str-list" id="re-str-list"></div>
+      </div>
+
+      <div class="re-view" id="re-view-disasm" hidden>
+        <div class="codecbar">
+          <label>起始地址 <input id="re-dis-start" type="text" spellcheck="false" placeholder="0x140001000（VA，PE 也可填 RVA）" autocomplete="off"></label>
+          <label>条数
+            <select id="re-dis-count">
+              <option value="120">120</option>
+              <option value="300" selected>300</option>
+              <option value="600">600</option>
+              <option value="1200">1200</option>
+            </select>
+          </label>
+          <button class="btn mini" id="re-dis-go" type="button">反汇编</button>
+          <button class="btn mini" id="re-dis-entry" type="button">入口点</button>
+          <button class="btn mini" id="re-dis-next" type="button" disabled>继续</button>
+          <span class="cp-note" id="re-dis-note" role="status"></span>
+        </div>
+        <div class="re-xrefs" id="re-xrefs" hidden></div>
+        <div class="re-dis-list" id="re-dis-list"></div>
+      </div>
     </div>
 
     <aside class="pv" id="pv">

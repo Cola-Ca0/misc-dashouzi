@@ -299,7 +299,7 @@
       if (off + size <= b.length) maxEnd = Math.max(maxEnd, off + size);
     }
     findings.push(finding('L1', 'elf', `ELF${is64 ? '64' : '32'} ${le ? 'LE' : 'BE'} · ${shnum} 个节`, {
-      confidence: 0.5, offset: 0,
+      confidence: 0.5, offset: 0, re: true,
       actual: `type=${type} machine=${machine} sections@0x${hex(shoff)}`,
       detail: maxEnd ? `按节表算，文件有效区到 0x${hex(maxEnd)}` : '节表越界或为空'
     }));
@@ -335,7 +335,7 @@
       if (rawPtr + rawSize <= b.length) maxEnd = Math.max(maxEnd, rawPtr + rawSize);
     }
     findings.push(finding('L1', 'pe', `PE · ${nsec} 个节`, {
-      confidence: 0.5, offset: peOff, actual: `machine=0x${hex(machine)}`, preview: secs.join('\n')
+      confidence: 0.5, offset: peOff, re: true, actual: `machine=0x${hex(machine)}`, preview: secs.join('\n')
     }));
     tailFinding(findings, artifacts, b, maxEnd, '最后一个节');
     const text = MDZ.strings(b, 6).join('\n');
@@ -965,7 +965,7 @@
         });
       }
       findings.push(finding('L1', 'macho_fat', `Mach-O fat${fat64 ? ' (64-bit arch)' : ''} · ${slices.length} 个架构切片`, {
-        confidence: 0.95, offset: 0,
+        confidence: 0.95, offset: 0, re: true,
         actual: slices.map(s => `cpu 0x${hex(s.cputype)} @0x${hex(s.offset)}+${s.size}`).join(' | '),
         recipe: 'lipo -info / otool -l'
       }));
@@ -1034,7 +1034,7 @@
       p += cmdsize;
     }
     findings.push(finding('L1', 'macho', `Mach-O ${is64 ? '64' : '32'} 位 · cpu 0x${hex(cputype)} · filetype ${filetype} · ${ncmds} 条命令`, {
-      confidence: 0.95, offset: 0,
+      confidence: 0.95, offset: 0, re: true,
       actual: `${segs.length} 段 / ${sects.length} 节${entry != null ? ' · 入口 0x' + hex(entry) : ''}`,
       detail: `段：${segs.map(s => s.segname || '(无名)').join(' ')}；sizeofcmds ${sizeofcmds}${unknown ? '；' + unknown + ' 条未解析命令' : ''}`,
       preview: segs.map(s => `${s.segname} fileoff=0x${hex(s.fileoff)} filesize=0x${hex(s.filesize)} sections=${s.nsects}`).join('\n') +

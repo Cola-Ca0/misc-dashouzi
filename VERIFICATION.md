@@ -479,3 +479,23 @@ node tests/cdp-smoke.js
 - `finding()` 助手只拷贝白名单字段，`crack` 字段要加进 00-util 才会带到 UI。
 - CDP 中重复 `DOM.getDocument` 会让旧 nodeId 失效 → 复用最初的 `root.nodeId` 做 `DOM.querySelector`。
 - 掩码/暴力热循环里「最后一个头字节解完不必再更新 keys」，每候选省一次 update；前缀状态复用让掩码速度比逐候选重算高一个量级。
+
+## v1.6.0 逆向分析 + UPX 脱壳（2026-12-25）
+
+| 项目 | 实现 | 验证 |
+|---|---|---|
+| 结构解析 | `src/57-re.js`：PE（COFF 长节名从符号串表还原、overlay 排除 COFF 符号表）、ELF（32/64、LE/BE、无节表时用 PT_LOAD 合成映射）、Mach-O（thin/fat、LC_MAIN/LC_UNIXTHREAD 入口、LC_SYMTAB 导入导出）；节表/段表、入口 VA/RVA/文件偏移、导入导出、每节熵、overlay、字符串（ASCII + UTF-16LE，带偏移/VA） | Node：合成 PE/ELF/Mach-O 全字段断言；真 MinGW `hello.exe` 解析出 16 节（`.debug_*` 长节名解析正确）、34 个导入、overlay=无、GCC/MinGW 指纹；真 `hello.upx.exe` 识别 UPX 5.00 / 3 节 / 5 导入 |
+| 壳 / 编译器指纹 | UPX：`UPX!` 魔数 + 版本（魔数前 4 字节，如 `5.00`）+ `UPX0/UPX1/UPX2` 节名；有节名无魔数 → `modified`（疑似魔改）；ASPack/MPRESS/VMProtect/Themida/Enigma/PECompact 等节名；MSVC Rich header、GCC/MinGW、Clang、Go、Rust、.NET | 夹具 `re_pe_upx.exe` standard=true/5.00；`re_pe_suspect.exe` modified=true；真 `hello2.magic.exe`（魔数改 `XXXX`）→ 疑似魔改 |
+| 反汇编 | x86/x86-64 常用指令子集线性扫描：ALU/移位/乘除/mov/lea/push/pop/jcc/call/ret/movzx/movsx/cmovcc/setcc/字符串指令/SSE 常见 mov·xor·pxor、lock cmpxchg/xadd、endbr64、RF 相对与 SIB/REX 寻址；未知字节 `db`；`target` / `memAddr` 供 UI 标注与跳转 | Node 单向量 15 项；与 `objdump -d -M intel` 对拍真 `hello.exe` 整个 `.text`（4608 字节）：解出 1439 条，字节级一致 1403/1403 个 objdump 指令起点，仅 1 个 `db`（0x140001d40，objdump 同样当数据）；前 800 条 0 个 db |
+| 引用查找 | `reFindXrefs` 线性扫描可执行节，匹配 `target` / `memAddr`；20 万条指令 / 1.5s 上限 + 截断提示 | 夹具 PE 字符串引用命中 `lea` @0x140001008、IAT 引用命中 `call [rip+…]` @0x14000100f；ELF 字符串引用 @0x401004 |
+| UPX 脱壳（companion 0.9.0） | `TOOL_NAMES` 加 `upx`；`ACTIONS["upx.unpack"]` → `upx -d -o upx-unpacked.bin <file>`；`resolve_tool("upx")`：`MDZ_UPX` → PATH → companion 同目录 / 同级 upx/ → 本机 `tools/RE/upx-*/upx.exe`；失败原样回显 stderr | Python：真 `run_action` 解 `hello.upx.exe` 得 46800B 产物（sha256 与 `upx -d` 独立结果一致）；NotPackedException / CantUnpackException（魔改）原样返回；companion 单测 38/38（新增 upx 命令、fake 成功/失败、工具错配、MDZ_UPX 解析） |
+| 逆向页 UI | 新顶层「逆向分析」页（概览 / 字符串 / 反汇编 + UPX 卡片）；分析台 PE/ELF/Mach-O 发现「逆向分析」按钮；UPX 成功后自动载入解壳产物、显示 OEP、`analyzeBytes` 送分析台 | CDP PASS：PE 概览/字符串过滤/找引用/跳转 VA+RVA/入口点/IAT 注释（`KERNEL32.dll!ExitProcess`）；桩 companion UPX 成功→载入 unpacked→分析台出 `flag{re_pe_ok}`；失败→`CantUnpackException` 中文魔改提示；自检 181/0 |
+| 真链路 E2E | `.scratch/re-e2e.js`：真 companion 0.9.0 + 本机 upx 5.0.0 + Edge | PASS：`hello2.upx.exe` 识别 UPX 5.00（3 节）→ 真脱壳 → OEP 0x14000134a（与裸 `hello2.exe` 一致）→ 16 节 / 导入恢复 → 字符串 `flag{upx_e2e_ok}` 引用 1 处（`lea rcx, [rip+0x2c70]` 带注释）→ 分析台出 flag；`hello2.magic.exe` 判「疑似 UPX 壳（可能被魔改）」→ 真 upx `CantUnpackException` → UI 中文提示 |
+
+回归：`node tests/run.js` **705/705**（145 fixture）；`python -m unittest tests.test_companion` **38/38**；浏览器自检 **181/0**；`node tests/cdp-smoke.js` PASS（含 RE 全流程 + 桩 UPX 脱壳 + 失败路径）；`node tests/companion-smoke.js` PASS（7 工具 / 12 动作，含 `upx.unpack`）。
+
+踩坑记录：
+- 64 位立即数用 `Number` 拼接会丢精度（`mov rax, imm64` 末字节被舍入成 00）→ 用 hi/lo 分段 `toString(16)` 拼字符串。
+- `0F B1 cmpxchg` / `0F C1 xadd` 没覆盖会让 `lock cmpxchg` 处线性反汇编错位 3 字节（靠巧合才重新对齐）；补上后全 `.text` 仅 1 个 `db`。
+- MinGW 长节名 `/4` 要读 COFF 符号表后面的字符串表；PE overlay 计算要把符号表 + 字符串表算进有效区，否则真 exe 会把调试符号误报成 overlay。
+- CDP 上传新文件后若只等 `#status` 以「完成：」开头，会在 `loadFiles` 刚替换 `#fileinfo`、旧 `#status` 尚未清掉时抢跑点到旧按钮 → 上传前先清空 `#status` 并同时等结果内容。

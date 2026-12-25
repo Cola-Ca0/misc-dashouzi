@@ -1217,6 +1217,133 @@ function zeroBmp() {
     extra.crackPseudo = true;
     await ev(`document.querySelector('#viewtabs [data-view="analysis"]').click()`);
 
+    // ---- 逆向分析：PE 结构 / 反汇编 / 引用 / UPX 识别与脱壳（桩 companion） ----
+    const rePeB64 = fs.readFileSync(path.join(ROOT, 'tests', 'fixtures', 're_pe.exe')).toString('base64');
+    const rePeFile = path.join(ROOT, 'tests', 'fixtures', 're_pe.exe');
+    const reUpxFile = path.join(ROOT, 'tests', 'fixtures', 're_pe_upx.exe');
+    await ev(`document.querySelector('#status').textContent = ''`);
+    await send('DOM.setFileInputFiles', { files: [rePeFile], nodeId }, S);
+    if (!await waitFor(`document.querySelector('#fileinfo').textContent.includes('re_pe.exe') && document.querySelector('#status').textContent.startsWith('完成：') && document.querySelector('#result').textContent.includes('PE · 2 个节')`)) {
+      throw new Error('re_pe.exe 未完成分析：' + await ev(`document.querySelector('#status').textContent`));
+    }
+    const reBtnClicked = await ev(`(() => { const b = document.querySelector('[data-re-open]'); if (!b) return false; b.click(); return true; })()`);
+    if (!reBtnClicked) throw new Error('PE 发现里没有「逆向分析」按钮');
+    if (!await waitFor(`getComputedStyle(document.querySelector('#pane-re')).display !== 'none' && document.querySelector('#re-file-note').textContent.includes('re_pe.exe') && document.querySelector('#re-summary').textContent.includes('PE32+')`)) {
+      throw new Error('逆向分析页未载入 PE：' + await ev(`document.querySelector('#re-file-note').textContent + ' / ' + document.querySelector('#re-summary').textContent`));
+    }
+    const reOverview = await ev(`({
+      rows: document.querySelectorAll('#re-sections tbody tr').length,
+      text: document.querySelector('#re-view-overview').textContent,
+      upxHidden: document.querySelector('#re-upx-card').hidden,
+      pvHidden: getComputedStyle(document.querySelector('#pv')).display === 'none',
+      imports: document.querySelector('#re-imports').textContent,
+      exports: document.querySelector('#re-exports').textContent,
+      summary: document.querySelector('#re-summary').textContent
+    })`);
+    if (reOverview.rows !== 2 || !reOverview.text.includes('ExitProcess') || !reOverview.exports.includes('re_export') ||
+        !reOverview.upxHidden || !reOverview.pvHidden || !reOverview.summary.includes('入口点=VA 0x140001000') && !reOverview.summary.includes('0x140001000')) {
+      throw new Error('逆向概览异常：' + JSON.stringify(reOverview));
+    }
+    extra.reOverview = { rows: reOverview.rows, upxHidden: reOverview.upxHidden };
+    // 字符串 → 找引用 → 反汇编
+    await ev(`(() => {
+      document.querySelector('#re-sub-strings').click();
+      const f = document.querySelector('#re-str-filter'); f.value = 're_pe_ok'; f.dispatchEvent(new Event('input'));
+    })()`);
+    if (!await waitFor(`document.querySelector('#re-str-list').textContent.includes('flag{re_pe_ok}')`)) {
+      throw new Error('RE 字符串过滤未命中：' + await ev(`document.querySelector('#re-str-list').textContent`));
+    }
+    await ev(`(() => {
+      const b = Array.from(document.querySelectorAll('#re-str-list [data-re-xref]')).find(x => (x.dataset.reLabel || '').includes('re_pe_ok'));
+      if (!b) throw new Error('no xref button');
+      b.click();
+    })()`);
+    if (!await waitFor(`document.querySelector('#re-xrefs').textContent.includes('引用 1 处') && document.querySelector('#re-dis-list').textContent.includes('lea rdi, [rip+0x1131]') && document.querySelector('#re-dis-list .re-cmt') && document.querySelector('#re-dis-list .re-cmt').textContent.includes('flag{re_pe_ok}')`)) {
+      throw new Error('RE 字符串引用/反汇编异常：' + await ev(`document.querySelector('#re-xrefs').textContent + ' / ' + document.querySelector('#re-dis-list').textContent.slice(0, 160)`));
+    }
+    // 跳到导出地址（VA 与 RVA 两种输入）
+    await ev(`(() => { const el = document.querySelector('#re-dis-start'); el.value = '0x140001030'; document.querySelector('#re-dis-go').click(); })()`);
+    if (!await waitFor(`document.querySelector('#re-dis-list').textContent.includes('xor rax, rax') && document.querySelector('#re-dis-list').textContent.includes('inc rax')`)) {
+      throw new Error('RE 跳转导出地址失败：' + await ev(`document.querySelector('#re-dis-list').textContent.slice(0, 160)`));
+    }
+    await ev(`(() => { const el = document.querySelector('#re-dis-start'); el.value = '0x1030'; document.querySelector('#re-dis-go').click(); })()`);
+    if (!await waitFor(`document.querySelector('#re-dis-list').textContent.includes('inc rax') && document.querySelector('#re-dis-note').textContent.includes('0x140001030')`)) {
+      throw new Error('RE RVA 输入未归一到 VA：' + await ev(`document.querySelector('#re-dis-note').textContent`));
+    }
+    await ev(`document.querySelector('#re-dis-entry').click()`);
+    if (!await waitFor(`document.querySelector('#re-dis-list').textContent.includes('lea rdi, [rip+0x1131]')`)) throw new Error('RE 回入口点失败');
+    const reImpCmt = await ev(`(() => {
+      const rows = Array.from(document.querySelectorAll('#re-dis-list .re-ins'));
+      const r = rows.find(x => x.textContent.includes('call qword ptr [rip+0x10ab]'));
+      return r ? (r.querySelector('.re-cmt') ? r.querySelector('.re-cmt').textContent : '') : '';
+    })()`);
+    if (!reImpCmt.includes('KERNEL32.dll!ExitProcess')) throw new Error('RE 导入标注缺失：' + reImpCmt);
+    extra.reDisasm = { refs: true, jump: true, impCmt: reImpCmt };
+
+    // UPX：识别 → 桩 companion 脱壳 → 自动载入 + 送分析台
+    await ev(`document.querySelector('#viewtabs [data-view="analysis"]').click()`);
+    await ev(`document.querySelector('#status').textContent = ''`);
+    await send('DOM.setFileInputFiles', { files: [reUpxFile], nodeId }, S);
+    if (!await waitFor(`document.querySelector('#fileinfo').textContent.includes('re_pe_upx.exe') && document.querySelector('#status').textContent.startsWith('完成：') && document.querySelector('#result').textContent.includes('re_pe_upx.exe')`)) {
+      throw new Error('re_pe_upx.exe 未完成分析');
+    }
+    await ev(`(() => { const b = document.querySelector('[data-re-open]'); if (!b) throw new Error('no re btn'); b.click(); })()`);
+    if (!await waitFor(`!document.querySelector('#re-upx-card').hidden && document.querySelector('#re-upx-title').textContent.includes('UPX 5.00')`)) {
+      throw new Error('RE UPX 卡片异常：' + await ev(`JSON.stringify({ title: document.querySelector('#re-upx-title').textContent, fileNote: document.querySelector('#re-file-note').textContent, fileinfo: document.querySelector('#fileinfo').textContent, status: document.querySelector('#status').textContent.slice(0, 60), reBtns: document.querySelectorAll('[data-re-open]').length, hidden: document.querySelector('#re-upx-card').hidden })`));
+    }
+    extra.reUpxDetect = await ev(`({ title: document.querySelector('#re-upx-title').textContent, detail: document.querySelector('#re-upx-detail').textContent, manual: document.querySelector('#re-upx-manual').textContent })`);
+    if (!extra.reUpxDetect.detail.includes('UPX0') || !extra.reUpxDetect.manual.includes('upx -d -o unpacked.bin')) {
+      throw new Error('RE UPX 卡片内容异常：' + JSON.stringify(extra.reUpxDetect));
+    }
+    await ev(`(() => {
+      window.__upxCalls = [];
+      window.__origCompanionRun = window.MDZ.companionRun;
+      window.MDZ.companionRun = async (url, token, payload) => {
+        window.__upxCalls.push({ url: url, token: token, tool: payload.tool, action: payload.action, name: payload.name, b64len: (payload.data_b64 || '').length });
+        return { ok: true, exit: 0, stdout: 'Unpacked 1 file.', stderr: '', artifacts: [{ name: 'upx-unpacked.bin', size: 1554, b64: ${JSON.stringify(rePeB64)} }] };
+      };
+      document.querySelector('#re-upx-run').click();
+    })()`);
+    if (!await waitFor(`document.querySelector('#re-action-note').textContent.includes('脱壳成功') && document.querySelector('#re-file-note').textContent.includes('unpacked-re_pe_upx.exe') && document.querySelector('#re-upx-card').hidden`, 15000)) {
+      throw new Error('RE UPX 脱壳流程异常：' + await ev(`document.querySelector('#re-action-note').textContent + ' / ' + document.querySelector('#re-upx-note').textContent + ' / ' + document.querySelector('#re-file-note').textContent`));
+    }
+    const reUpxDone = await ev(`({
+      calls: window.__upxCalls,
+      note: document.querySelector('#re-action-note').textContent,
+      summary: document.querySelector('#re-summary').textContent,
+      imports: document.querySelector('#re-imports').textContent,
+      upxHidden: document.querySelector('#re-upx-card').hidden
+    })`);
+    if (reUpxDone.calls.length !== 1 || reUpxDone.calls[0].tool !== 'upx' || reUpxDone.calls[0].action !== 'upx.unpack' ||
+        reUpxDone.calls[0].name !== 're_pe_upx.exe' || reUpxDone.calls[0].b64len < 100 ||
+        !reUpxDone.note.includes('OEP 0x140001000') || !reUpxDone.summary.includes('PE32+') || !reUpxDone.imports.includes('ExitProcess')) {
+      throw new Error('RE UPX 脱壳结果异常：' + JSON.stringify(reUpxDone));
+    }
+    if (!await waitFor(`document.querySelector('#fileinfo').textContent.includes('unpacked-re_pe_upx.exe') && document.querySelector('#status').textContent.startsWith('完成：') && document.querySelector('#result').textContent.includes('flag{re_pe_ok}')`, 15000)) {
+      throw new Error('RE 脱壳产物未送分析台：' + await ev(`document.querySelector('#fileinfo').textContent + ' / ' + document.querySelector('#status').textContent`));
+    }
+    extra.reUpxUnpack = { calls: reUpxDone.calls, note: reUpxDone.note };
+    // UPX 失败路径：CantUnpackException 中文提示
+    await ev(`document.querySelector('#viewtabs [data-view="analysis"]').click()`);
+    await ev(`document.querySelector('#status').textContent = ''`);
+    await send('DOM.setFileInputFiles', { files: [reUpxFile], nodeId }, S);
+    if (!await waitFor(`document.querySelector('#fileinfo').textContent.includes('re_pe_upx.exe') && document.querySelector('#status').textContent.startsWith('完成：') && document.querySelector('#result').textContent.includes('re_pe_upx.exe')`)) {
+      throw new Error('re_pe_upx.exe 二次分析失败');
+    }
+    await ev(`(() => { const b = document.querySelector('[data-re-open]'); if (!b) throw new Error('no re btn'); b.click(); })()`);
+    if (!await waitFor(`!document.querySelector('#re-upx-card').hidden && document.querySelector('#re-upx-title').textContent.includes('UPX 5.00')`)) {
+      throw new Error('RE UPX 二次识别失败');
+    }
+    await ev(`(() => {
+      window.MDZ.companionRun = async () => ({ ok: true, exit: 1, stdout: 'Unpacked 0 files.', stderr: 'upx: re_pe_upx.exe: CantUnpackException: file is possibly modified/hacked/protected; take care!\\n', artifacts: [] });
+      document.querySelector('#re-upx-run').click();
+    })()`);
+    if (!await waitFor(`document.querySelector('#re-upx-note').textContent.includes('CantUnpackException') && document.querySelector('#re-upx-note').textContent.includes('魔改') && !document.querySelector('#re-upx-run').disabled`, 10000)) {
+      throw new Error('RE UPX 失败提示异常：' + await ev(`document.querySelector('#re-upx-note').textContent`));
+    }
+    extra.reUpxFail = await ev(`document.querySelector('#re-upx-note').textContent`);
+    await ev(`window.MDZ.companionRun = window.__origCompanionRun; document.querySelector('#viewtabs [data-view="analysis"]').click()`);
+
     // Worker 异步建不起来（启动失败）时，在飞的任务要用主线程补跑，不能整批失败。
     await send('Page.navigate', { url: PAGE }, S);
     if (!await waitFor(`document.querySelector('#selftest') && document.querySelector('#selftest').textContent.includes('自检')`)) {

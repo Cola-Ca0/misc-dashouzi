@@ -1,4 +1,4 @@
-# misc大手子 v1.5.0
+# misc大手子 v1.6.0
 
 [English](README.md) · **中文**
 
@@ -40,7 +40,7 @@
 
 ## 版本说明页
 
-顶栏最后一个标签「版本说明」是独立页面：上面是当前能力总表（图像 / 压缩与容器 / 音频与流量 / Crypto 求解 / Web 扫描 / 压缩包破解 / 通用），
+顶栏最后一个标签「版本说明」是独立页面：上面是当前能力总表（图像 / 压缩与容器 / 音频与流量 / Crypto 求解 / Web 扫描 / 压缩包破解 / 逆向分析 / 通用），
 下面是逐版本更新记录，每版分「新增」与「修复」两栏，当前版本会高亮。内容来自 `src/76-changelog.js`。
 
 ## 文件头被削 / 开头多字节修复
@@ -68,6 +68,7 @@
 | steghide | 仍需外部程序（算法本身没法用 LSB 穷举代替） |
 | bkcrack | 仍需外部程序（ZIP 条目列表已内置；已知明文攻击见手动命令模板） |
 | ARCHPR（字典 / 暴力 / 掩码） | **「压缩包破解」页已内置**：ZIP 传统加密（ZipCrypto）的字典 / 暴力 / 掩码纯浏览器爆破；WinZip AES / RAR / 7z 仍需外部 ARCHPR 或 hashcat |
+| upx | **「逆向分析」页内置** UPX 识别 + 一键脱壳（companion 0.9.0 调本机 `upx.exe -d`）；未装时给手动命令 |
 | dirsearch | 「Web 扫描 → 目录扫描」在 companion 里实现（线程 + 软 404 基准）；「全部字典」直接读本机 dirsearch 的 `db/dicc.txt` |
 | nmap（端口扫描部分） | 「Web 扫描 → 端口扫描」：TCP connect + 服务名 + banner（不做 SYN 扫描 / 指纹） |
 
@@ -170,6 +171,15 @@
 - 本机 ARCHPR 字典（需 companion 0.8.0+）：`/api/wordlists` 列出 `Z:\laragon\ctf\tools\Misc\ARCHPR` 下 6 个字典，`/api/wordlist?name=&limit=` 按行截取（默认 600000 行、上限 1,000,000 行；目录可用环境变量 `MDZ_ARCHPR_DIR` 覆盖）；字典文件运行时读取，不复制进仓库
 - 边界：只爆破 ZIP 传统加密（method 0 / 8 / 14，含数据描述符 bit3 条目）；WinZip AES（method 99）、strong encryption、加密中央目录、RAR、7z 会识别并提示外部工具（hashcat `-m 13600` / 外部 ARCHPR / bkcrack），不硬解；非 ASCII 口令按 UTF-8 编码（老工具本地编码如 GBK 扫不到）
 
+**逆向分析（「逆向分析」页）**
+- 结构解析：PE（PE32 / PE32+，含 COFF 符号表长节名）、ELF（32/64、LE/BE；无节表时用 PT_LOAD 合成映射）、Mach-O（thin / fat，LC_MAIN / LC_UNIXTHREAD 入口；LC_SYMTAB 符号）—— 节表/段表、入口点（VA / RVA / 文件偏移）、导入/导出表、每节熵、overlay、字符串（偏移 + VA，含 UTF-16LE）
+- 壳与编译器指纹：UPX（`UPX!` 魔数 / `UPX0`/`UPX1` 节名 / 版本串；有节名无魔数判「疑似魔改」）；ASPack / MPRESS / VMProtect / Themida / Enigma / PECompact 等节名特征；MSVC（Rich header）/ GCC / MinGW / Clang / Go / Rust / .NET(CLR 提示)
+- 反汇编查看器：x86 / x86-64 常用指令子集（mov/lea/ALU/移位/乘除/分支/call/ret/push/pop/movzx/movsx/cmovcc/setcc/SSE 常见 mov·xor·pxor、lock cmpxchg / xadd、endbr64 等）；入口点或任意地址（PE 可填 RVA）起线性反汇编；地址与分支/调用目标可点击跳转；字符串 / 导入(IAT) / 导出符号注释；未知字节显示 `db`
+- 「找引用」：对字符串 VA 或导入 IAT 槽线性扫描可执行节，列出引用指令地址（点击跳转反汇编）；设 20 万条指令 / 1.5s 上限并提示截断
+- UPX 脱壳：识别到 UPX 后显示卡片 + 「UPX 脱壳」按钮 → companion 0.9.0 调本机 `upx.exe -d -o upx-unpacked.bin <file>`（白名单动作 `upx.unpack`）；产物自动载入逆向页并标出原入口点 OEP，同时送往分析台继续分析；失败原样显示 UPX stderr（`NotPackedException` / `CantUnpackException` 魔改中文提示）；未连 companion 时给出手动命令
+- 联动：分析台的 PE / ELF / Mach-O 发现带「逆向分析」按钮；只做静态分析，不运行样本
+- 边界：不做伪代码反编译、ARM/ARM64 反汇编、.NET/APK/DEX 反编译；反汇编是常用指令子集（非全指令集）；引用查找为线性扫描，可能有数据/指令混排误判
+
 **Web 扫描（走本机 companion）**
 - 新顶层「Web 扫描」页，两个子页：目录扫描（dirsearch 式）与端口扫描；任务跑在 companion 里，页面轮询进度、随时可停
 - 目录扫描：目标 URL、字典三档（常用 = 内置 377 条 / 全部 = 运行时读本机 dirsearch 的 `db/dicc.txt` / 自定义 = 粘贴或上传 `.txt`）、附加后缀（给无后缀路径追加；字典里的 `%EXT%` 占位按 dirsearch 语义替换）、线程（默认 20）、超时（默认 5s）、软 404 基准过滤；结果列状态码 / 长度 / 耗时 / Location；404 与等于基准的软 404 不计
@@ -184,6 +194,7 @@
 - **Web 扫描要联网**：只有「Web 扫描」页会主动发包，而且必须启动 companion；网页本体仍是零网络。只对已授权的目标（CTF / 本地靶场）使用。
 - **不支持**：JPEG DCT 隐写（steghide/outguess/F5）、ZIP 传统加密以外的口令爆破（WinZip AES / RAR / 7z；ZIP ZipCrypto 的字典 / 暴力 / 掩码已内置）、WebP 像素解码（TIFF 基线像素已支持）、GIF 帧按处置/透明规则合成（逐帧解码已支持）、超大文件（默认像素上限 6M，可调到 20M）。
 - **压缩包破解**：密码校验只支持 ZipCrypto（method 0/8/14）；伪加密、AES、RAR、7z 见「压缩包破解」章节。ZipCrypto 速度以实测为准（界面按实时速率显示 ETA）；字典大文件由 companion 按行截取，不会整文件读入 140MB 的 `dict.txt`。
+- **逆向分析**：只做静态结构解析 + x86/x64 常用指令子集反汇编 + 引用查找；不反编译伪代码、不做 ARM/ARM64、.NET/APK；反汇编遇到未支持指令显示 `db 0x..`。UPX 一键脱壳需 companion 0.9.0+ 与本机 `upx.exe`（自动找 PATH / `MDZ_UPX` / companion 同目录 / 同级 `upx` / 本机 `tools/RE/upx-*/upx.exe`）；魔改 UPX 只识别提示，标准 `upx -d` 会失败。
 - 双图对比要求两张图尺寸完全一致；不一致只给提示，不自动裁剪。对比按 8-bit 通道计算，16-bit 图只看低字节。
 - 宽或高为 0 的图会被拒绝解码/跳过渲染，不会拖垮整批分析。
 - companion 是可选组件：不启动时 HTML 不会发起任何网络请求；启动后页面只会连接本机回环地址，token 必填。
@@ -229,6 +240,8 @@ python companion.py --fake-tools        # 没装外部工具时用假实现验�
 
 **压缩包破解**的本机 ARCHPR 字典也用同一个 companion（0.8.0）：`/api/wordlists` 列出 `ARCHPR/` 下白名单里的字典文件，`/api/wordlist?name=<id>&limit=<n>` 流式按行读取（默认 600000 行、上限 1,000,000）。字典目录默认找 `companion.py` 同级的 `../ARCHPR`，可用环境变量 `MDZ_ARCHPR_DIR` 指定；字典内容运行时读取、不落盘、不复制进仓库。未连 companion 时仍可粘贴 / 上传字典文件。
 
+**逆向分析的 UPX 脱壳**（companion 0.9.0）：新增工具 `upx` 与动作 `upx.unpack`（`upx -d -o upx-unpacked.bin <file>`，产物经临时目录回传）。`upx.exe` 查找顺序：`MDZ_UPX` 环境变量 → PATH → companion 同目录 / 同级 `upx/` / 上一级 → 本机 `tools/RE/upx-*/upx.exe`（含 `UPX脱壳工具` 子目录）。网页端「逆向分析」页的 UPX 卡片一键调用；外部工具面板里也能手动运行该动作。
+
 安全边界：
 
 - 只允许监听回环地址；传 `0.0.0.0` 会拒绝启动。
@@ -258,7 +271,7 @@ python build.py
 # 发布版：不内联壁纸（仓库里的成品就是这个）
 python build.py --no-bg
 
-# 回归测试（单元向量 + 140 个 fixture + 真实样本 + fuzz + 修复 + 音频/pcap/条码 + 对比/报告/递归树 + ZipCrypto 口令破解）
+# 回归测试（单元向量 + 145 个 fixture + 真实样本 + fuzz + 修复 + 音频/pcap/条码 + 对比/报告/递归树 + ZIP 口令破解 + 逆向分析）
 node tests/run.js
 
 # 浏览器自检（file://）
@@ -295,6 +308,7 @@ src/52-carrier.js   字体 / SQLite 行 / Git / Java class / ELF / PE / LNK / OL
 src/53-pdf.js       PDF 结构审计
 src/55-archives.js  TAR / RAR / 7Z / bzip2 / ISO / MP4
 src/56-zipcrack.js  ZipCrypto 口令破解：候选空间（字典/暴力/掩码）、校验与确认、伪加密修复
+src/57-re.js       逆向分析：PE/ELF/Mach-O 解析、UPX 识别、x86/x64 反汇编与引用查找
 src/60-scan.js      位平面/LSB 扫描与打分、渲染
 src/62-audio.js     WAV/MP3/FLAC 审计、音频 LSB、Morse、DTMF、FFT 频谱
 src/64-pcap.js      pcap/pcapng、TCP 重组、DNS/HTTP/USB/ICMP
@@ -319,6 +333,7 @@ companion.py        可选的本地工具桥（stdlib，仅回环；外部工具
 
 - JPEG DCT 隐写、steghide 口令爆破、ZIP 传统加密以外的口令爆破（WinZip AES / RAR / 7z）、WebP 像素解码、GIF 帧合成规则仍不做（TIFF 基线像素已支持）；GIF/APNG 只到逐帧解码。
 - 压缩包破解仅覆盖 ZIP ZipCrypto；非 ASCII 口令按 UTF-8 编码；压缩方法限 0 / 8 / 14。
+- 逆向分析：反汇编为 x86 / x86-64 常用指令子集（非全指令集），未知字节显示 `db`；不做反编译 / ARM / .NET / APK 反编译；引用查找为线性扫描可能误判；UPX 脱壳需 companion 0.9.0 + 本机 upx.exe，魔改 UPX 仅识别提示。
 - 双图对比要求同尺寸；不同尺寸只提示，不自动裁剪。
 - 批量最多 50 个文件，全部结果驻留内存。
 - 16-bit PNG 的 LSB 扫描按低字节/高字节拆成两个通道，报告里会显示 `R` / `Rhi`。
@@ -329,6 +344,8 @@ companion.py        可选的本地工具桥（stdlib，仅回环；外部工具
 - Crypto：RSA 不做 Coppersmith/LLL、加密 PEM、DSA/ECC；PRNG 恢复（LCG/MT19937）与哈希长度扩展未做。分解类攻击受迭代上限约束（rho ≤ 200000 步、p−1 B = 10000、Fermat ≤ 100000 步），超出会在尝试里明确标失败。
 
 ## 版本
+
+v1.6.0（2026-12-25）— 逆向分析：新顶层「逆向分析」页（PE / ELF / Mach-O 结构解析 + 导入导出 + 熵/overlay/字符串 + 壳与编译器指纹；x86/x86-64 常用指令子集反汇编 + 字符串/导入引用查找）；UPX 识别 + 一键脱壳（companion 0.9.0 调本机 upx.exe -d，产物自动回载与送分析台、标出 OEP；失败显示 UPX 报错与魔改提示）；分析台 PE/ELF/Mach-O 发现带「逆向分析」入口。Node 回归 705 项（145 fixture），companion 单测 38 项，浏览器自检 181 项，Edge CDP 冒烟（含「在分析台进入逆向分析」全流程与桩 UPX 脱壳）通过；真链路 E2E（真 companion + 本机 upx 5.0.0）通过。
 
 v1.5.0（2026-12-23）— 压缩包破解：新顶层「压缩包破解」页，纯浏览器 ZipCrypto 字典 / 暴力 / 掩码（多 Worker、进度与 ETA、停止、主线程回退）；字典四来源（上传/粘贴、内置弱口令、分析线索、本机 ARCHPR 字典经 companion 0.8.0 按行读取）；命中后解密提取并可继续分析；伪加密检测与一键修复；分析台加密 ZIP 发现带「去爆破」入口。Node 回归 661 项（140 fixture），companion 单测 36 项，浏览器自检 173 项，Edge CDP 冒烟（含真 Worker 与主线程回退）通过。
 

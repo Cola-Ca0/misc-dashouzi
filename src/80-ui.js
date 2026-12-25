@@ -82,6 +82,7 @@
   const BRANCH_CACHE_BYTES = 96 * 1024 * 1024;
   const branchBySource = new WeakMap();
   let crackApi = null; // 由 bindCrack 注册：分析台的「去爆破」按钮用
+  let reApi = null;    // 由 bindRe 注册：分析台的「逆向分析」按钮用
   let loadSeq = 0, analyzeSeq = 0, renderSeq = 0;
 
   function esc(s) {
@@ -1306,6 +1307,8 @@
         ? `<button class="mini primary" data-repair="${i}">修复并分析</button>` : '';
       const crackBtn = f.crack && f.type === 'zip_entry'
         ? `<button class="mini primary" data-crack-entry="${i}">去爆破</button>` : '';
+      const reBtn = f.re
+        ? `<button class="mini primary" data-re-open="${i}">逆向分析</button>` : '';
       const prev = f.preview ? `<pre>${esc(f.preview)}</pre>` : '';
       const detail = f.detail ? `<div class="detail">${esc(f.detail)}</div>` : '';
       const recipe = f.recipe ? `<pre>复现：${esc(f.recipe)}</pre>` : '';
@@ -1317,7 +1320,7 @@
         </div>
         <div class="meta">${off}${decl}${act}${file}</div>
         ${detail}${prev}${recipe}
-        ${payloadBtn || repairBtn || crackBtn ? `<div class="actions">${payloadBtn}${repairBtn}${crackBtn}</div>` : ''}
+        ${payloadBtn || repairBtn || crackBtn || reBtn ? `<div class="actions">${payloadBtn}${repairBtn}${crackBtn}${reBtn}</div>` : ''}
       </div>`;
     }).join('');
     return `<div class="section"><h3>发现 · ${r.findings.length}</h3>${items}</div>`;
@@ -2202,6 +2205,14 @@
       crackApi.open(state.bytes, r.name || (state.file && state.file.name) || 'input.zip', f.crack.index);
       $('#viewtabs [data-view="crack"]').click();
     }));
+    // PE / ELF / Mach-O 发现 → 跳到「逆向分析」页并载入当前文件
+    $$('[data-re-open]').forEach(b => b.addEventListener('click', () => {
+      if (state.busy || gen !== renderSeq) return;
+      const f = r.findings[parseInt(b.dataset.reOpen, 10)];
+      if (!f || !f.re || !reApi || !state.bytes) return;
+      reApi.open(state.bytes, r.name || (state.file && state.file.name) || 'input.bin');
+      $('#viewtabs [data-view="re"]').click();
+    }));
     $$('[data-adl]').forEach(b => b.addEventListener('click', () => {
       if (state.busy || gen !== renderSeq) return;
       const a = r.artifacts[parseInt(b.dataset.adl, 10)];
@@ -2652,6 +2663,21 @@
         check('ZIP 口令破解 ?d?d?d?d → 1234', zr.found === '1234' && zr.checked === 1235, JSON.stringify(zr));
         const zu = M.unlockZIP(zb, zr.found);
         check('ZIP 用口令解出条目', zu.ok && zu.okCount === 1 && (M.utf8(zu.entries[0].data) || '').indexOf('flag{zipcrypto_stored}') >= 0);
+      }
+      const rfx = (S.fixtures || []).find(x => x.name === 're_pe.exe');
+      if (rfx) {
+        const rb = M.b64decode(rfx.b64);
+        const ri = M.reInspect(rb);
+        check('RE 解析 PE（节 / 导入 / 导出 / 字符串）', ri.ok && ri.format === 'PE' && ri.sections.length === 2 &&
+          ri.imports.some(i => i.name === 'ExitProcess') && ri.exports.some(e => e.name === 're_export') &&
+          ri.strings.some(s => s.text === 'flag{re_pe_ok}'));
+        const rd = M.reDisasm(rb, ri.entry.offset, ri.entry.va, { count: 4, mode: 64, endOffset: 0x400 });
+        check('RE 反汇编入口（RIP 相对 lea）', rd.insns[3] && rd.insns[3].text === 'lea rdi, [rip+0x1131]' && rd.insns[3].memAddr === 0x140002140);
+      }
+      const ufx = (S.fixtures || []).find(x => x.name === 're_pe_upx.exe');
+      if (ufx) {
+        const ui = M.reInspect(M.b64decode(ufx.b64));
+        check('RE UPX 特征识别', ui.ok && ui.packer.upx.detected && ui.packer.upx.standard && ui.packer.upx.version === '5.00');
       }
       const tiny = { width: 2, height: 1, channels: { R: Uint8Array.from([1, 2]), G: Uint8Array.from([3, 4]), B: Uint8Array.from([5, 6]), A: Uint8Array.from([255, 255]) } };
       const bmp = M.encodeBMP(tiny);
@@ -3121,7 +3147,7 @@
     });
   }
 
-  let webOnShow = null, crackOnShow = null;
+  let webOnShow = null, crackOnShow = null, reOnShow = null;
 
   function bindViews() {
     $('#branch-graph').addEventListener('click', e => {
@@ -3140,8 +3166,9 @@
       $('#pane-codec').style.display = view === 'codec' ? 'flex' : 'none';
       $('#pane-web').style.display = view === 'web' ? 'flex' : 'none';
       $('#pane-crack').style.display = view === 'crack' ? 'flex' : 'none';
+      $('#pane-re').style.display = view === 're' ? 'flex' : 'none';
       $('#pane-about').style.display = view === 'about' ? 'block' : 'none';
-      $('#pv').style.display = (view === 'about' || view === 'codec' || view === 'web' || view === 'crack') ? 'none' : '';
+      $('#pv').style.display = (view === 'about' || view === 'codec' || view === 'web' || view === 'crack' || view === 're') ? 'none' : '';
       $('#filters').style.display = (view === 'analysis' && state.items.some(x => x.result)) ? '' : 'none';
       if (view === 'nodes') {
         renderBranches();
@@ -3153,6 +3180,8 @@
         if (webOnShow) webOnShow();
       } else if (view === 'crack') {
         if (crackOnShow) crackOnShow();
+      } else if (view === 're') {
+        if (reOnShow) reOnShow();
       } else if (view === 'analysis') {
         if (state.result) pvShowResult(state.result);
         mirrorCompanionToAnalysis();
@@ -4602,6 +4631,365 @@
     };
   }
 
+  // ---------- 逆向分析（PE / ELF / Mach-O 结构 + x86/x64 反汇编 + UPX 脱壳） ----------
+  function bindRe() {
+    const pane = $('#pane-re');
+    if (!pane) return;
+    const ELF_SEG_NAMES = {
+      0: 'NULL', 1: 'LOAD', 2: 'DYNAMIC', 3: 'INTERP', 4: 'NOTE', 5: 'SHLIB', 6: 'PHDR', 7: 'TLS',
+      0x6474e550: 'GNU_EH_FRAME', 0x6474e551: 'GNU_STACK', 0x6474e552: 'GNU_RELRO', 0x6474e553: 'GNU_PROPERTY'
+    };
+    const fileNote = $('#re-file-note'), actionNote = $('#re-action-note');
+    const upxCard = $('#re-upx-card'), upxTitle = $('#re-upx-title'), upxDetail = $('#re-upx-detail');
+    const upxRun = $('#re-upx-run'), upxNote = $('#re-upx-note'), upxManual = $('#re-upx-manual');
+    const subBtns = { overview: $('#re-sub-overview'), strings: $('#re-sub-strings'), disasm: $('#re-sub-disasm') };
+    const subViews = { overview: $('#re-view-overview'), strings: $('#re-view-strings'), disasm: $('#re-view-disasm') };
+    const subNote = $('#re-sub-note'), summaryEl = $('#re-summary');
+    const sectionsTable = $('#re-sections'), segmentsWrap = $('#re-segments-wrap'), segmentsTable = $('#re-segments');
+    const importsEl = $('#re-imports'), exportsEl = $('#re-exports'), importsNote = $('#re-imports-note'), exportsNote = $('#re-exports-note');
+    const strFilter = $('#re-str-filter'), strList = $('#re-str-list'), strNoteEl = $('#re-str-note');
+    const disStart = $('#re-dis-start'), disCount = $('#re-dis-count'), disGo = $('#re-dis-go');
+    const disEntry = $('#re-dis-entry'), disNext = $('#re-dis-next');
+    const disNote = $('#re-dis-note'), disList = $('#re-dis-list'), xrefsEl = $('#re-xrefs');
+    const useCurrentBtn = $('#re-use-current'), pickBtn = $('#re-pick'), reFile = $('#re-file');
+
+    let reBytes = null, reName = '', reInfo = null, reLoaded = false;
+    let maps = { symbol: new Map(), importSlot: new Map(), strings: new Map() };
+    let lastDis = null, upxBusy = false;
+
+    function setNote(el, text, bad) {
+      if (!el) return;
+      el.textContent = text || '';
+      el.style.color = bad ? 'var(--danger)' : '';
+    }
+    function hx(n) { return n == null ? '—' : '0x' + Number(n).toString(16); }
+    function parseAddr(v) {
+      const s = String(v || '').trim();
+      if (!s) return NaN;
+      if (/^0x[0-9a-f]+$/i.test(s)) return parseInt(s, 16);
+      if (/^[0-9]+$/.test(s)) return parseInt(s, 10);
+      return NaN;
+    }
+
+    function buildMaps() {
+      maps = { symbol: new Map(), importSlot: new Map(), strings: new Map() };
+      if (!reInfo || !reInfo.ok) return;
+      for (const e of reInfo.exports || []) if (e.va != null) maps.symbol.set(e.va, e.name);
+      for (const im of reInfo.imports || []) {
+        if (im.iatVa != null) maps.importSlot.set(im.iatVa, (im.library ? im.library + '!' : '') + im.name);
+      }
+      for (const s of reInfo.strings || []) {
+        if (s.va != null && !maps.strings.has(s.va)) maps.strings.set(s.va, s.text);
+      }
+    }
+
+    function renderSummary() {
+      summaryEl.innerHTML = reInfo.summary.map(r =>
+        `<div><span class="k">${esc(r.k)}</span><span class="v">${esc(r.v)}</span></div>`).join('');
+    }
+    function renderSections() {
+      const rows = reInfo.sections.map(s => {
+        const hi = s.entropy >= 7.2 ? ' class="hi"' : '';
+        return `<tr><td>${esc(s.name)}</td><td>${s.va ? hx(s.va) : '—'}</td><td>${hx(s.vsize)}</td>` +
+          `<td>${hx(s.rawOffset)}</td><td>${hx(s.rawSize)}</td><td>${esc(s.flags || '')}</td><td${hi}>${Number(s.entropy || 0).toFixed(2)}</td></tr>`;
+      }).join('');
+      sectionsTable.innerHTML = '<thead><tr><th>名称</th><th>VA</th><th>虚拟大小</th><th>文件偏移</th><th>文件大小</th><th>权限</th><th>熵</th></tr></thead><tbody>' + rows + '</tbody>';
+      const segs = reInfo.segments || [];
+      if (segs.length) {
+        segmentsWrap.hidden = false;
+        const segRows = segs.map(s => {
+          const t = s.type != null ? (ELF_SEG_NAMES[s.type] || ('type ' + s.type)) : '';
+          return `<tr><td>${esc(s.name || t)}</td><td>${s.va ? hx(s.va) : '—'}</td><td>${hx(s.rawOffset)}</td>` +
+            `<td>${hx(s.rawSize != null ? s.rawSize : s.filesz)}</td><td>${hx(s.vsize != null ? s.vsize : s.memsz)}</td><td>${esc(s.flagsStr || '')}</td></tr>`;
+        }).join('');
+        segmentsTable.innerHTML = '<thead><tr><th>段 / 类型</th><th>VA</th><th>文件偏移</th><th>文件大小</th><th>内存大小</th><th>权限</th></tr></thead><tbody>' + segRows + '</tbody>';
+      } else {
+        segmentsWrap.hidden = true;
+        segmentsTable.innerHTML = '';
+      }
+    }
+    function renderImports() {
+      const imps = reInfo.imports || [];
+      importsNote.textContent = imps.length ? imps.length + ' 个' : '无';
+      if (!imps.length) { importsEl.innerHTML = '<div class="re-tag">（没有解析到导入表）</div>'; return; }
+      const groups = new Map();
+      for (const im of imps) {
+        const lib = im.library || '未定义符号 / 动态符号';
+        if (!groups.has(lib)) groups.set(lib, []);
+        groups.get(lib).push(im);
+      }
+      let html = '', shown = 0;
+      for (const [lib, arr] of groups) {
+        html += `<div class="grp">${esc(lib)}（${arr.length}）</div>`;
+        for (const im of arr) {
+          if (shown >= 600) { html += '<div class="re-tag">……（条目过多，仅显示前 600 条）</div>'; break; }
+          shown++;
+          const label = (im.library ? im.library + '!' : '') + im.name;
+          const xref = im.iatVa != null
+            ? `<button class="mini" type="button" data-re-xref="${im.iatVa}" data-re-label="${esc(label)}">找引用</button>` : '';
+          html += `<div class="row"><span class="re-row-fill">${esc(im.name)}</span>` +
+            (im.iatVa != null ? `<span class="re-tag">${hx(im.iatVa)}</span>` : '') + xref + '</div>';
+        }
+        if (shown >= 600) break;
+      }
+      importsEl.innerHTML = html;
+    }
+    function renderExports() {
+      const exps = reInfo.exports || [];
+      exportsNote.textContent = exps.length ? exps.length + ' 个' : '无';
+      if (!exps.length) { exportsEl.innerHTML = '<div class="re-tag">（没有导出符号）</div>'; return; }
+      exportsEl.innerHTML = exps.slice(0, 600).map(e => {
+        const jump = e.va != null ? `<button class="mini" type="button" data-re-jump="${e.va}">跳转</button>` : '';
+        return `<div class="row"><span class="re-row-fill">${esc(e.name)}${e.forwarder ? ' → ' + esc(e.forwarder) : ''}</span>` +
+          (e.va != null ? `<span class="re-tag">${hx(e.va)}</span>` : '') + jump + '</div>';
+      }).join('');
+    }
+    function renderStrings() {
+      if (!reInfo || !reInfo.ok) return;
+      const q = String(strFilter.value || '').trim().toLowerCase();
+      const all = reInfo.strings || [];
+      const matched = [];
+      for (const s of all) {
+        if (q) {
+          const t = s.text.toLowerCase();
+          const vaTxt = s.va != null ? ('0x' + s.va.toString(16)) : '';
+          const offTxt = '0x' + s.offset.toString(16);
+          if (t.indexOf(q) < 0 && vaTxt.indexOf(q) < 0 && offTxt.indexOf(q) < 0) continue;
+        }
+        matched.push(s);
+        if (matched.length >= 600) break;
+      }
+      const show = matched.slice(0, 300);
+      strNoteEl.textContent = `显示 ${show.length} / 匹配 ${matched.length >= 600 ? '600+' : matched.length} · 共 ${reInfo.stringsTotal || all.length} 条` +
+        (reInfo.stringsTruncated ? '（已截断）' : '');
+      strList.innerHTML = show.map(s => {
+        const xr = s.va != null
+          ? `<button class="mini" type="button" data-re-xref="${s.va}" data-re-label="${esc(s.text.slice(0, 48))}">找引用</button>`
+          : '<span class="re-tag">无地址</span>';
+        return `<div class="re-str-row"><span class="re-off">${hx(s.offset)}</span><span class="re-va">${s.va != null ? hx(s.va) : '—'}</span>` +
+          `<span class="re-str-txt">${esc(s.text)}</span>${xr}</div>`;
+      }).join('') || '<div class="re-tag">没有匹配的字符串</div>';
+    }
+
+    function modeOf() { return reInfo && reInfo.bits === 32 ? 32 : 64; }
+    function commentFor(i) {
+      const out = [];
+      if (i.target != null) {
+        const s = maps.symbol.get(i.target);
+        if (s) out.push(s);
+      }
+      if (i.memAddr != null) {
+        if (maps.importSlot.has(i.memAddr)) out.push(maps.importSlot.get(i.memAddr));
+        else if (maps.strings.has(i.memAddr)) {
+          const t = maps.strings.get(i.memAddr);
+          out.push('"' + (t.length > 64 ? t.slice(0, 64) + '…' : t) + '"');
+        } else if (maps.symbol.has(i.memAddr)) out.push(maps.symbol.get(i.memAddr));
+      }
+      return out.join(' · ');
+    }
+    function startDisasm(offset, addr) {
+      if (!reInfo || !reInfo.ok) return;
+      const b = reBytes;
+      let endOffset = b.length, sec = null;
+      for (const s of reInfo.sections || []) {
+        if (s.rawSize > 0 && offset >= s.rawOffset && offset < s.rawOffset + s.rawSize) {
+          sec = s; endOffset = Math.min(b.length, s.rawOffset + s.rawSize); break;
+        }
+      }
+      const count = parseInt(disCount.value, 10) || 300;
+      const r = M.reDisasm(b, offset, addr, { count, mode: modeOf(), endOffset });
+      lastDis = { startOffset: offset, startAddr: addr, nextOffset: r.nextOffset, nextAddr: r.nextAddr, done: r.done };
+      disNote.textContent = `${hx(addr)} 起 ${r.insns.length} 条` + (sec ? ' · 所在节 ' + sec.name : ' · 不在节内') + ' · 结束于 ' + hx(r.nextAddr);
+      disNext.disabled = r.done;
+      disStart.value = hx(addr);
+      if (!r.insns.length) { disList.innerHTML = '<div class="re-tag">这个地址没有可反汇编的字节</div>'; return; }
+      disList.innerHTML = r.insns.map(i => {
+        const cmt = commentFor(i);
+        const jump = i.target != null ? `<button class="re-link" type="button" data-re-jump="${i.target}">→ ${hx(i.target)}</button>` : '';
+        return `<div class="re-ins"><button class="re-addr" type="button" data-re-jump="${i.addr}" title="从这里开始反汇编">${hx(i.addr)}</button>` +
+          `<span class="re-bytes">${esc(i.bytes)}</span><span class="re-text">${esc(i.text)}</span>${jump}` +
+          (cmt ? `<span class="re-cmt">; ${esc(cmt)}</span>` : '') + '</div>';
+      }).join('');
+    }
+    function jumpToAddr(addr) {
+      if (!reInfo || !reInfo.ok || !reBytes) { setNote(disNote, '先载入可执行文件', true); return; }
+      let a = addr;
+      if (reInfo.format === 'PE' && reInfo.imageBase && a < reInfo.imageBase && M.reAddrToOffset(reInfo, a) != null) a += reInfo.imageBase;
+      const off = M.reAddrToOffset(reInfo, a);
+      if (off == null) { setNote(disNote, '地址 ' + hx(a) + ' 无法映射到文件偏移（不在任何节内）', true); return; }
+      startDisasm(off, a);
+    }
+    function jumpToEntry() {
+      if (!reInfo || !reInfo.ok) return;
+      const e = reInfo.entry || {};
+      if (e.va != null && e.offset != null) { jumpToAddr(e.va); return; }
+      if (e.offset != null) { startDisasm(e.offset, e.va != null ? e.va : e.offset); return; }
+      if (e.va != null) { jumpToAddr(e.va); return; }
+      setNote(disNote, '没有可用的入口点信息', true);
+    }
+    function showReView(name) {
+      for (const k of Object.keys(subBtns)) {
+        subBtns[k].setAttribute('aria-pressed', String(k === name));
+        subViews[k].hidden = k !== name;
+      }
+      if (!reLoaded) return;
+      if (name === 'strings') renderStrings();
+      else if (name === 'disasm' && !lastDis) jumpToEntry();
+    }
+    function findXrefs(va, label) {
+      if (!reInfo || !reInfo.ok) return;
+      const r = M.reFindXrefs(reBytes, reInfo, va, { maxInsns: 200000, timeMs: 1500 });
+      showReView('disasm');
+      if (!r.ok) { setNote(disNote, r.error || '引用查找失败', true); return; }
+      const hits = r.hits || [];
+      const head = `「${esc(label || hx(va))}」← 引用 ${hits.length} 处` +
+        (r.truncated ? ` · 扫描已截断（已扫 ${r.scanned} 条指令）` : ` · 已扫 ${r.scanned} 条指令`);
+      const body = hits.length
+        ? hits.slice(0, 80).map(h => `<div class="row"><button class="re-link" type="button" data-re-jump="${h.addr}">${hx(h.addr)}</button> <code>${esc(h.text)}</code></div>`).join('')
+        : '<div class="re-tag">没有找到直接引用（可能是间接/偏移访问，或线性扫描未覆盖）</div>';
+      xrefsEl.hidden = false;
+      xrefsEl.innerHTML = `<div><b>${head}</b> <button class="mini" type="button" data-re-xrefs-close>关闭</button></div>` + body;
+      if (hits.length) jumpToAddr(hits[0].addr);
+    }
+
+    function reLoad(bytes, name) {
+      let b;
+      try { b = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes); } catch (e) { setNote(actionNote, '无效的文件数据', true); return; }
+      reBytes = b;
+      reName = name || 'input.bin';
+      reInfo = M.reInspect(b);
+      reLoaded = !!(reInfo && reInfo.ok);
+      lastDis = null;
+      xrefsEl.hidden = true; xrefsEl.innerHTML = '';
+      disList.innerHTML = ''; disNote.textContent = ''; disNext.disabled = true; disStart.value = '';
+      strFilter.value = '';
+      setNote(actionNote, '');
+      setNote(upxNote, '');
+      upxRun.disabled = false;
+      fileNote.textContent = reName + ' · ' + fmtSize(b.length) + (reLoaded ? ` · ${reInfo.format} ${reInfo.arch} ${reInfo.bits}` : '');
+      if (!reLoaded) {
+        upxCard.hidden = true;
+        subNote.textContent = '';
+        summaryEl.innerHTML = `<div class="codec-note">${esc((reInfo && reInfo.error) || '不是 PE / ELF / Mach-O 文件')}</div>`;
+        sectionsTable.innerHTML = ''; segmentsWrap.hidden = true;
+        importsEl.innerHTML = ''; exportsEl.innerHTML = ''; importsNote.textContent = ''; exportsNote.textContent = '';
+        strList.innerHTML = ''; strNoteEl.textContent = '';
+        subBtns.overview.disabled = false; subBtns.strings.disabled = true; subBtns.disasm.disabled = true;
+        showReView('overview');
+        return;
+      }
+      subBtns.overview.disabled = false; subBtns.strings.disabled = false; subBtns.disasm.disabled = false;
+      buildMaps();
+      renderSummary();
+      renderSections();
+      renderImports();
+      renderExports();
+      renderStrings();
+      const upx = reInfo.packer && reInfo.packer.upx;
+      if (upx && upx.detected) {
+        upxCard.hidden = false;
+        upxTitle.textContent = upx.standard
+          ? ('检测到 UPX 壳' + (upx.version ? '（UPX ' + upx.version + '）' : ''))
+          : '疑似 UPX 壳（可能被魔改）';
+        upxDetail.textContent = (upx.evidence || []).join(' · ') + (upx.standard ? ' · 可按标准 UPX 尝试脱壳' : ' · 标准 upx -d 可能会失败');
+        upxManual.textContent = '手动命令：upx -d -o unpacked.bin "<文件>"' + (upx.standard ? '' : '（魔改 UPX 需先修复 UPX! 魔数或节名）');
+        setNote(upxNote, state.companion && state.companion.token
+          ? 'companion 已配置，可一键脱壳'
+          : '一键脱壳需先连接 companion（Web 扫描页 / 分析台）；也可按下面命令手动脱');
+      } else {
+        upxCard.hidden = true;
+      }
+      subNote.textContent = reInfo.format + ' · ' + reInfo.bits + ' 位' + (reInfo.entry && reInfo.entry.va != null ? ' · 入口 ' + hx(reInfo.entry.va) : '');
+      showReView('overview');
+    }
+
+    upxRun.addEventListener('click', async () => {
+      if (upxBusy || !reLoaded) return;
+      const c = state.companion;
+      if (!c.token) {
+        setNote(upxNote, '先连接 companion（在 Web 扫描页或分析台填 URL + token）才能调本机 upx.exe；也可以照下面的手动命令自己跑', true);
+        return;
+      }
+      upxBusy = true; upxRun.disabled = true;
+      setNote(upxNote, '准备发送给 companion…');
+      try {
+        const data_b64 = await M.b64encodeAsync(reBytes, p => setNote(upxNote, '编码 ' + Math.round(p * 100) + '%…'));
+        if (data_b64 == null) { setNote(upxNote, '已取消'); return; }
+        setNote(upxNote, '脱壳中…');
+        const res = await M.companionRun(c.url, c.token, { tool: 'upx', action: 'upx.unpack', name: reName, data_b64 });
+        const errTxt = String(res.stderr || res.stdout || '').trim();
+        if (res.exit === 0 && res.artifacts && res.artifacts.length) {
+          let out = null;
+          try { out = M.b64decode(res.artifacts[0].b64 || ''); } catch (e) { out = null; }
+          if (!out || !out.length) throw new Error('upx 返回了空产物');
+          const beforeVa = reInfo.entry && reInfo.entry.va != null ? hx(reInfo.entry.va) : '?';
+          const outName = 'unpacked-' + reName.replace(/^.*[\\/]/, '');
+          reLoad(out, outName);
+          const newVa = reInfo.ok && reInfo.entry && reInfo.entry.va != null ? hx(reInfo.entry.va) : '?';
+          setNote(actionNote, `脱壳成功：${outName}（原入口点 OEP ${newVa}，脱壳前 ${beforeVa}）· 已载入逆向页并送分析台`);
+          try { analyzeBytes(out, outName); } catch (e) { /* ignore */ }
+        } else {
+          let hint = '脱壳失败（upx 退出码 ' + res.exit + '）';
+          if (/CantUnpackException/i.test(errTxt)) hint += '：UPX 拒绝解包——文件可能被魔改/加保护，标准 upx -d 解不了（需手工修复 UPX 头或节名）';
+          else if (/NotPackedException/i.test(errTxt)) hint += '：UPX 认为这不是它打包的文件';
+          setNote(upxNote, hint + (errTxt ? ' · ' + errTxt.replace(/\s+/g, ' ').slice(-240) : ''), true);
+        }
+      } catch (e) {
+        let msg = String(e && e.message || e);
+        if (/upx/i.test(msg) && /未安装|不在 PATH|未知工具/.test(msg)) msg += ' · 确认本机 upx.exe 在 PATH / companion 同目录，或 companion 已重启到 0.9.0';
+        else if (/连不上 companion/i.test(msg)) msg += ' · 先启动 companion 并在 Web 扫描页 / 分析台连接';
+        setNote(upxNote, '脱壳失败：' + msg, true);
+      } finally {
+        upxBusy = false;
+        upxRun.disabled = false;
+      }
+    });
+
+    useCurrentBtn.addEventListener('click', () => {
+      if (!state.bytes) { setNote(actionNote, '分析台还没有文件', true); return; }
+      reLoad(state.bytes, (state.result && state.result.name) || (state.file && state.file.name) || 'input.bin');
+    });
+    pickBtn.addEventListener('click', () => reFile.click());
+    reFile.addEventListener('change', () => {
+      const f = reFile.files[0];
+      reFile.value = '';
+      if (!f) return;
+      if (f.size > 64 * 1024 * 1024) { setNote(actionNote, '文件太大（>64MB）', true); return; }
+      f.arrayBuffer().then(buf => reLoad(new Uint8Array(buf), f.name)).catch(e => setNote(actionNote, '读取失败：' + (e && e.message || e), true));
+    });
+    subBtns.overview.addEventListener('click', () => showReView('overview'));
+    subBtns.strings.addEventListener('click', () => showReView('strings'));
+    subBtns.disasm.addEventListener('click', () => showReView('disasm'));
+    strFilter.addEventListener('input', () => renderStrings());
+    disGo.addEventListener('click', () => {
+      const a = parseAddr(disStart.value);
+      if (isNaN(a)) { setNote(disNote, '地址格式：0x… 十六进制或十进制', true); return; }
+      jumpToAddr(a);
+    });
+    disStart.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); disGo.click(); } });
+    disEntry.addEventListener('click', jumpToEntry);
+    disNext.addEventListener('click', () => { if (lastDis && !lastDis.done) jumpToAddr(lastDis.nextAddr); });
+
+    pane.addEventListener('click', (e) => {
+      const xrefBtn = e.target.closest('[data-re-xref]');
+      if (xrefBtn) { findXrefs(Number(xrefBtn.dataset.reXref), xrefBtn.dataset.reLabel || ''); return; }
+      if (e.target.closest('[data-re-xrefs-close]')) { xrefsEl.hidden = true; return; }
+      const jumpBtn = e.target.closest('[data-re-jump]');
+      if (jumpBtn) { showReView('disasm'); jumpToAddr(Number(jumpBtn.dataset.reJump)); }
+    });
+
+    subBtns.strings.disabled = true;
+    subBtns.disasm.disabled = true;
+    summaryEl.innerHTML = '<div class="codec-note">还没有载入可执行文件。点「使用当前文件」，或在分析台找到 PE / ELF / Mach-O 后点「逆向分析」。</div>';
+    reApi = { open: (bytes, name) => reLoad(bytes, name) };
+    reOnShow = () => {
+      if (!reBytes && state.bytes) {
+        const info = M.reInspect(state.bytes);
+        if (info && info.ok) reLoad(state.bytes, (state.result && state.result.name) || (state.file && state.file.name) || 'input.bin');
+      }
+    };
+  }
+
   // ---------- 版本说明 ----------
   function renderAbout() {
     const box = $('#pane-about');
@@ -4669,6 +5057,7 @@
     bindCrypto();
     bindWeb();
     bindCrack();
+    bindRe();
     bindNodeEditor();
     $('#analyze').addEventListener('click', () => {
       if (!state.busy) runCurrentAnalysis();

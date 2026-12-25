@@ -80,6 +80,16 @@
       ]
     },
     {
+      group: '逆向分析',
+      items: [
+        'PE / ELF / Mach-O 结构解析：节表/段表、入口点（VA / RVA / 文件偏移）、导入/导出表、每节熵、overlay、字符串（偏移/VA）、.NET(CLR) 提示',
+        '壳与编译器指纹：UPX（UPX! 魔数 / UPX 节名 / 版本 / 疑似魔改）、ASPack / MPRESS / VMProtect / Themida / Enigma / PECompact 等节名特征；MSVC / GCC / Clang / Go / Rust',
+        'x86 / x86-64 常用指令子集线性反汇编：入口点或任意地址起、分支/调用目标点击跳转、字符串 / 导入(IAT) / 导出符号注释、未知字节降级 db；字符串与导入槽「找引用」',
+        'UPX 脱壳：检测 + 一键脱壳（companion 0.9.0 调本机 upx.exe -d），产物自动载入逆向页并送分析台、标出原入口点 OEP；失败原样显示 UPX 报错（NotPacked / CantUnpack 魔改提示）；无 companion 时给手动命令',
+        '分析台 PE / ELF / Mach-O 发现带「逆向分析」入口；只做静态分析、不运行样本；不做反编译 / ARM / .NET / APK'
+      ]
+    },
+    {
       group: '通用',
       items: [
         '魔数识别 + 扩展名对账（真身与扩展名不符时点名）',
@@ -99,6 +109,20 @@
   ];
 
   const CHANGELOG = [
+    {
+      version: '1.6.0', date: '2026-12-25', title: '逆向分析：结构解析 / 反汇编 / UPX 脱壳',
+      added: [
+        '新顶层「逆向分析」页：PE / ELF / Mach-O 静态结构解析（节表/段表、入口点、导入/导出表、每节熵、overlay、字符串及其 VA）+ 壳 / 编译器指纹',
+        '反汇编查看器：x86 / x86-64 常用指令子集线性反汇编，入口点或任意地址起，分支/调用目标与地址可点击跳转，字符串 / 导入(IAT) / 导出符号注释，未知字节 db；「找引用」线性扫描可执行节',
+        'UPX 脱壳：前端识别 UPX（UPX! 魔数 / UPX 节名 / 版本 / 疑似魔改）；companion 0.9.0 新增 upx 工具与 upx.unpack 动作（upx -d -o upx-unpacked.bin），失败原样回显 UPX 报错并中文提示魔改',
+        '脱壳联动：产物自动载入逆向页并标出原入口点 OEP，同时送往分析台继续递归分析；分析台 PE / ELF / Mach-O 的发现新增「逆向分析」按钮',
+        '核心 src/57-re.js：reInspect / reDisasm / reFindXrefs / reAddrToOffset / reOffsetToAddr；新增合成 fixtures（re_pe / re_pe_upx / re_pe_suspect / re_elf / re_macho）'
+      ],
+      fixed: [
+        'companion.py 0.9.0：TOOL_NAMES 增加 upx，resolve_tool 支持 MDZ_UPX / PATH / companion 同目录 / ../upx / 本机 tools/RE/upx-*/upx.exe',
+        'finding() 新增 re 字段，auditPE / auditELF / auditMachO 主发现带「逆向分析」入口'
+      ]
+    },
     {
       version: '1.5.0', date: '2026-12-23', title: 'ZIP 压缩包破解：字典 / 暴力 / 掩码',
       added: [

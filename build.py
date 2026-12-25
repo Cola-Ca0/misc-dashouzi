@@ -1769,6 +1769,201 @@ def fixture_zip_pseudo():
     return bytes(b)
 
 
+# ---------- 逆向分析 fixtures（纯 Python 合成：PE32+ / ELF64 / Mach-O64 / UPX 特征） ----------
+def _re_pe_code():
+    """x64 代码：入口 → lea 字符串 → call [IAT] → call sub_1030 → mov eax,0x3c → ret。"""
+    code = bytearray(b"\x90" * 0x40)
+    code[0x00:0x01] = b"\x55"                      # push rbp
+    code[0x01:0x04] = b"\x48\x89\xe5"              # mov rbp, rsp
+    code[0x04:0x08] = b"\x48\x83\xec\x20"          # sub rsp, 0x20
+    disp = 0x140002140 - (0x140001000 + 0x0f)      # lea rdi, [rip+disp] → "flag{re_pe_ok}"
+    code[0x08:0x0f] = b"\x48\x8d\x3d" + struct.pack("<i", disp)
+    disp = 0x1400020c0 - (0x140001000 + 0x15)      # call qword ptr [rip+disp] → IAT 槽
+    code[0x0f:0x15] = b"\xff\x15" + struct.pack("<i", disp)
+    rel = 0x140001030 - (0x140001000 + 0x1a)       # call 0x140001030
+    code[0x15:0x1a] = b"\xe8" + struct.pack("<i", rel)
+    code[0x1a:0x1f] = b"\xb8\x3c\x00\x00\x00"      # mov eax, 0x3c
+    code[0x1f:0x25] = bytes.fromhex("4883c4205dc3")  # add rsp,0x20; pop rbp; ret
+    code[0x30:0x37] = bytes.fromhex("4831c048ffc0c3")  # sub_1030 / re_export: xor rax,rax; inc rax; ret
+    return bytes(code)
+
+
+def _re_pe_build(rename_upx=False, upx_magic=False):
+    text = _re_pe_code()
+    rdata = bytearray(0x200)
+
+    def put(off, data):
+        rdata[off:off + len(data)] = data
+
+    # 导出目录（RVA 0x2000 → rdata 0x000）
+    put(0x000, struct.pack("<IIHHIIIIIII", 0, 0, 0, 0, 0x2050, 1, 1, 1, 0x2028, 0x202C, 0x2030))
+    put(0x028, struct.pack("<I", 0x1030))          # AddressOfFunctions[0]
+    put(0x02C, struct.pack("<I", 0x2040))          # AddressOfNames[0]
+    put(0x030, struct.pack("<H", 0))               # AddressOfNameOrdinals[0]
+    put(0x040, b"re_export\x00")
+    put(0x050, b"re_pe.exe\x00")
+    # 导入描述符（RVA 0x2080）
+    put(0x080, struct.pack("<IIIII", 0x20E0, 0, 0, 0x2100, 0x20C0))
+    put(0x0C0, struct.pack("<QQ", 0x2120, 0))       # IAT @ RVA 0x20C0
+    put(0x0E0, struct.pack("<QQ", 0x2120, 0))       # ILT @ RVA 0x20E0
+    put(0x100, b"KERNEL32.dll\x00")                 # RVA 0x2100
+    put(0x120, struct.pack("<H", 0) + b"ExitProcess\x00")  # RVA 0x2120
+    put(0x140, b"flag{re_pe_ok}\x00")               # RVA 0x2140
+    if upx_magic:
+        put(0x160, b"5.00\x00UPX!")                 # RVA 0x2160
+    assert len(text) == 0x40 and len(rdata) == 0x200
+
+    dos = bytearray(0x80)
+    dos[0:2] = b"MZ"
+    struct.pack_into("<I", dos, 0x3C, 0x80)
+    coff = struct.pack("<HHIIIHH", 0x8664, 2, 0x67676767, 0, 0, 0xF0, 0x0022)
+    opt = bytearray(0xF0)
+    struct.pack_into("<H", opt, 0, 0x20B)
+    opt[2], opt[3] = 1, 0
+    struct.pack_into("<I", opt, 4, 0x200)
+    struct.pack_into("<I", opt, 8, 0x200)
+    struct.pack_into("<I", opt, 16, 0x1000)         # AddressOfEntryPoint
+    struct.pack_into("<I", opt, 20, 0x1000)         # BaseOfCode
+    struct.pack_into("<Q", opt, 24, 0x140000000)    # ImageBase
+    struct.pack_into("<I", opt, 32, 0x1000)         # SectionAlignment
+    struct.pack_into("<I", opt, 36, 0x200)          # FileAlignment
+    struct.pack_into("<HHHHHH", opt, 40, 6, 0, 0, 0, 6, 0)
+    struct.pack_into("<I", opt, 56, 0x3000)         # SizeOfImage
+    struct.pack_into("<I", opt, 60, 0x200)          # SizeOfHeaders
+    struct.pack_into("<H", opt, 68, 3)              # Subsystem = console
+    struct.pack_into("<H", opt, 70, 0x8160)         # DllCharacteristics
+    struct.pack_into("<Q", opt, 72, 0x100000)
+    struct.pack_into("<Q", opt, 80, 0x1000)
+    struct.pack_into("<Q", opt, 88, 0x100000)
+    struct.pack_into("<Q", opt, 96, 0x1000)
+    struct.pack_into("<I", opt, 108, 16)            # NumberOfRvaAndSizes
+
+    def dd(i, rva, size):
+        struct.pack_into("<II", opt, 112 + i * 8, rva, size)
+
+    dd(0, 0x2000, 0x80)   # export
+    dd(1, 0x2080, 0x28)   # import
+    dd(12, 0x20C0, 0x10)  # IAT
+
+    tname = b"UPX0\x00\x00\x00\x00" if rename_upx else b".text\x00\x00\x00"
+    rname = b"UPX1\x00\x00\x00\x00" if rename_upx else b".rdata\x00\x00"
+    secs = struct.pack("<8sIIIIIIHHI", tname, 0x40, 0x1000, 0x200, 0x200, 0, 0, 0, 0, 0x60000020)
+    secs += struct.pack("<8sIIIIIIHHI", rname, 0x180, 0x2000, 0x200, 0x400, 0, 0, 0, 0, 0x40000040)
+
+    head = bytearray(0x200)
+    head[0:0x80] = dos
+    head[0x80:0x84] = b"PE\x00\x00"
+    head[0x84:0x84 + len(coff)] = coff
+    head[0x98:0x98 + 0xF0] = opt
+    head[0x188:0x188 + len(secs)] = secs
+    text_raw = text + b"\x90" * (0x200 - len(text))
+    return bytes(head) + text_raw + bytes(rdata) + b"OVERLAY-DATA-re-ok"
+
+
+def fixture_re_pe():
+    return _re_pe_build()
+
+
+def fixture_re_pe_upx():
+    return _re_pe_build(rename_upx=True, upx_magic=True)
+
+
+def fixture_re_pe_suspect():
+    return _re_pe_build(rename_upx=True, upx_magic=False)
+
+
+def _re_elf_bytes():
+    TEXT_OFF, TEXT_VA, TEXT_SIZE = 0x1000, 0x401000, 0x40
+    RODATA_OFF, RODATA_VA, RODATA_SIZE = 0x2000, 0x402000, 0x40
+    DYNSTR_OFF, DYNSTR_VA, DYNSTR_SIZE = 0x3000, 0x403000, 0x10
+    DYNSYM_OFF, DYNSYM_VA, DYNSYM_SIZE = 0x3020, 0x403020, 0x48
+    SHSTRTAB_OFF = 0x3100
+    SHOFF = 0x4000
+    FILE_END = 0x4180
+
+    code = bytearray(b"\x90" * TEXT_SIZE)
+    code[0x00:0x04] = b"\x55\x48\x89\xe5"            # push rbp; mov rbp, rsp
+    disp = RODATA_VA - (TEXT_VA + 0x0B)              # lea rdi, [rip+disp] → "flag{re_elf_ok}"
+    code[0x04:0x0B] = b"\x48\x8d\x3d" + struct.pack("<i", disp)
+    rel = TEXT_VA + 0x30 - (TEXT_VA + 0x10)          # call sub @ 0x401030
+    code[0x0B:0x10] = b"\xe8" + struct.pack("<i", rel)
+    code[0x10:0x15] = b"\xb8\x00\x00\x00\x00"        # mov eax, 0
+    code[0x15:0x17] = b"\x5d\xc3"                    # pop rbp; ret
+    code[0x30:0x34] = bytes.fromhex("4831c0c3")      # xor rax, rax; ret
+
+    rodata = bytearray(b"\x00" * RODATA_SIZE)
+    rodata[0:len(b"flag{re_elf_ok}\x00")] = b"flag{re_elf_ok}\x00"
+    dynstr = b"\x00puts\x00main\x00"
+    dynsym = b""
+    dynsym += b"\x00" * 24
+    dynsym += struct.pack("<IBBHQQ", 1, 0x12, 0, 0, 0, 0)                # puts: SHN_UNDEF
+    dynsym += struct.pack("<IBBHQQ", 6, 0x12, 0, 1, TEXT_VA, 0x25)       # main: .text
+    assert len(dynstr) <= DYNSTR_SIZE and len(dynsym) == DYNSYM_SIZE
+
+    shstrtab = b"\x00.text\x00.rodata\x00.dynstr\x00.dynsym\x00.shstrtab\x00"
+    n = lambda s: shstrtab.index(s.encode() + b"\x00")  # noqa: E731
+    sh = b""
+    sh += b"\x00" * 64
+    sh += struct.pack("<IIQQQQIIQQ", n(".text"), 1, 0x6, TEXT_VA, TEXT_OFF, TEXT_SIZE, 0, 0, 16, 0)
+    sh += struct.pack("<IIQQQQIIQQ", n(".rodata"), 1, 0x2, RODATA_VA, RODATA_OFF, RODATA_SIZE, 0, 0, 8, 0)
+    sh += struct.pack("<IIQQQQIIQQ", n(".dynstr"), 3, 0x2, DYNSTR_VA, DYNSTR_OFF, DYNSTR_SIZE, 0, 0, 1, 0)
+    sh += struct.pack("<IIQQQQIIQQ", n(".dynsym"), 11, 0x2, DYNSYM_VA, DYNSYM_OFF, DYNSYM_SIZE, 3, 1, 8, 24)
+    sh += struct.pack("<IIQQQQIIQQ", n(".shstrtab"), 3, 0, 0, SHSTRTAB_OFF, len(shstrtab), 0, 0, 1, 0)
+    assert len(sh) == 6 * 64
+
+    ehdr = bytearray(64)
+    ehdr[0:16] = b"\x7fELF\x02\x01\x01\x00" + b"\x00" * 8
+    struct.pack_into("<HHIQQQIHHHHHH", ehdr, 16,
+                     2, 0x3E, 1, 0x401000, 0x40, SHOFF, 0,
+                     64, 56, 1, 64, 6, 5)
+    phdr = struct.pack("<IIQQQQQQ", 1, 7, 0, 0x400000, 0x400000, FILE_END, FILE_END, 0x1000)
+
+    out = bytearray(FILE_END)
+    out[0:64] = ehdr
+    out[0x40:0x40 + 56] = phdr
+    out[TEXT_OFF:TEXT_OFF + TEXT_SIZE] = code
+    out[RODATA_OFF:RODATA_OFF + RODATA_SIZE] = rodata
+    out[DYNSTR_OFF:DYNSTR_OFF + len(dynstr)] = dynstr
+    out[DYNSYM_OFF:DYNSYM_OFF + DYNSYM_SIZE] = dynsym
+    out[SHSTRTAB_OFF:SHSTRTAB_OFF + len(shstrtab)] = shstrtab
+    out[SHOFF:SHOFF + len(sh)] = sh
+    return bytes(out) + b"ELF-OVERLAY-re-ok"
+
+
+def fixture_re_elf():
+    return _re_elf_bytes()
+
+
+def _re_macho_bytes():
+    TEXT_OFF, TEXT_VA = 0x1000, 0x100001000
+    code = bytearray(b"\x90" * 0x40)
+    code[0x00:0x04] = b"\x55\x48\x89\xe5"            # push rbp; mov rbp, rsp
+    disp = 0x100001020 - (0x100001000 + 0x0B)         # lea rdi,[rip+disp] → 字符串
+    code[0x04:0x0B] = b"\x48\x8d\x3d" + struct.pack("<i", disp)
+    code[0x0B] = 0xC3                                 # ret
+    code[0x20:0x20 + len(b"flag{re_macho_ok}\x00")] = b"flag{re_macho_ok}\x00"
+    filesize = TEXT_OFF + 0x40
+
+    seg = struct.pack("<II16sQQQQIIII", 0x19, 152, b"__TEXT".ljust(16, b"\x00"),
+                      0x100000000, 0x2000, 0, filesize, 7, 5, 1, 0)
+    sect = struct.pack("<16s16sQQIIIIIIII", b"__text".ljust(16, b"\x00"), b"__TEXT".ljust(16, b"\x00"),
+                      0x100001000, 0x40, TEXT_OFF, 4, 0, 0, 0x80000400, 0, 0, 0)
+    assert len(seg) + len(sect) == 152
+    lcmain = struct.pack("<IIQQ", 0x80000028, 24, TEXT_OFF, 0)
+    sizeofcmds = len(seg) + len(sect) + len(lcmain)
+    header = struct.pack("<IIIIIIII", 0xFEEDFACF, 0x01000007, 3, 2, 2, sizeofcmds, 0, 0)
+    out = bytearray(filesize)
+    out[0:32] = header
+    out[32:32 + len(seg) + len(sect)] = seg + sect
+    out[32 + len(seg) + len(sect):32 + sizeofcmds] = lcmain
+    out[TEXT_OFF:TEXT_OFF + 0x40] = code
+    return bytes(out)
+
+
+def fixture_re_macho():
+    return _re_macho_bytes()
+
+
 def fixture_zw_text():
     """零宽字符隐写：U+200B=0 / U+200C=1，拼出 ASCII。"""
     msg = b"flag{zero_width}"
@@ -2214,6 +2409,11 @@ FIXTURES = [
     ("zipcrypto_deflate.zip", fixture_zipcrypto_deflate, ["ZipCrypto 加密"]),
     ("zipcrypto_desc.zip", fixture_zipcrypto_desc, ["ZipCrypto 加密", "数据描述符"]),
     ("zip_pseudo.zip", fixture_zip_pseudo, ["伪加密", "flag{zip_pseudo}"]),
+    ("re_pe.exe", fixture_re_pe, ["flag{re_pe_ok}"]),
+    ("re_pe_upx.exe", fixture_re_pe_upx, ["flag{re_pe_ok}"]),
+    ("re_pe_suspect.exe", fixture_re_pe_suspect, ["flag{re_pe_ok}"]),
+    ("re_elf.elf", fixture_re_elf, ["flag{re_elf_ok}"]),
+    ("re_macho.bin", fixture_re_macho, ["flag{re_macho_ok}"]),
     ("zero_width.txt", fixture_zw_text, ["零宽字符隐写", "flag{zero_width}"]),
     ("qr_flag.png", fixture_qr, ["二维码", "flag{qr_builtin}"]),
     ("qr_flag_rot.png", fixture_qr_rot, ["二维码", "flag{qr_builtin}"]),
@@ -2267,7 +2467,7 @@ CORE_MODULES = [
     "00-util.js", "10-inflate.js", "12-encode.js", "13-lzma.js", "14-qr.js", "15-bar.js",
     "16-rsa.js", "17-quadgrams.js", "18-classic.js", "19-xor.js",
     "20-png.js", "30-jpeg.js", "40-bmp.js", "50-formats.js", "52-carrier.js", "53-pdf.js",
-    "55-archives.js", "56-zipcrack.js", "60-scan.js", "61-drawn.js", "62-audio.js", "64-pcap.js", "65-diff.js",
+    "55-archives.js", "56-zipcrack.js", "57-re.js", "60-scan.js", "61-drawn.js", "62-audio.js", "64-pcap.js", "65-diff.js",
     "66-spectrum.js", "70-analyze.js", "75-companion.js", "76-changelog.js", "78-nodes.js",
 ]
 

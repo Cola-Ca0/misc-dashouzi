@@ -1384,6 +1384,109 @@ console.log('\n== ZIP 口令破解 ==');
   check('内置弱口令表非空且互异', M.BUILTIN_WEAK_PASSWORDS.length > 100 &&
     new Set(M.BUILTIN_WEAK_PASSWORDS).size === M.BUILTIN_WEAK_PASSWORDS.length);
 }
+console.log('\n== 逆向分析 ==');
+{
+  const fix = n => fs.readFileSync(path.join(__dirname, 'fixtures', n));
+  const pe = fix('re_pe.exe'), elf = fix('re_elf.elf'), macho = fix('re_macho.bin');
+  const upxPe = fix('re_pe_upx.exe'), susPe = fix('re_pe_suspect.exe');
+
+  const pi = M.reInspect(pe);
+  check('RE 识别 PE32+ x64', pi.ok && pi.format === 'PE' && pi.bits === 64 && pi.arch === 'x64');
+  check('RE PE 入口 VA/RVA/文件偏移', pi.entry.va === 0x140001000 && pi.entry.rva === 0x1000 && pi.entry.offset === 0x200);
+  check('RE PE 节表与熵', pi.sections.length === 2 && pi.sections[0].name === '.text' && pi.sections[0].executable &&
+    pi.sections[0].rawOffset === 0x200 && pi.sections[0].entropy > 0.5 && pi.sections[1].name === '.rdata');
+  check('RE PE 导入表', pi.imports.length === 1 && pi.imports[0].library === 'KERNEL32.dll' && pi.imports[0].name === 'ExitProcess' &&
+    pi.imports[0].iatVa === 0x1400020C0, JSON.stringify(pi.imports));
+  check('RE PE 导出表', pi.exports.length === 1 && pi.exports[0].name === 're_export' && pi.exports[0].va === 0x140001030 && pi.exports[0].ordinal === 1,
+    JSON.stringify(pi.exports));
+  check('RE PE 字符串带偏移与 VA', pi.strings.some(s => s.text === 'flag{re_pe_ok}' && s.offset === 0x540 && s.va === 0x140002140));
+  check('RE PE overlay', !!pi.overlay && pi.overlay.offset === 0x600 && pi.overlay.size === 18, JSON.stringify(pi.overlay));
+  check('RE 无壳 PE 不误报 UPX', pi.packer.upx.detected === false);
+  check('RE 地址/偏移互转（含 RVA 兜底）', M.reOffsetToAddr(pi, 0x540) === 0x140002140 && M.reAddrToOffset(pi, 0x140002140) === 0x540 &&
+    M.reAddrToOffset(pi, 0x2140) === 0x540);
+
+  const ui = M.reInspect(upxPe);
+  check('RE UPX 标准特征识别', ui.packer.upx.detected && ui.packer.upx.standard && !ui.packer.upx.modified &&
+    ui.packer.upx.version === '5.00' && ui.packer.upx.sectionNames.join(',') === 'UPX0,UPX1', JSON.stringify(ui.packer.upx));
+  const su = M.reInspect(susPe);
+  check('RE 疑似魔改 UPX', su.packer.upx.detected && su.packer.upx.modified && !su.packer.upx.standard, JSON.stringify(su.packer.upx));
+
+  function disOne(hexStr, addr, mode) {
+    const r = M.reDisasm(Buffer.from(hexStr, 'hex'), 0, addr, { count: 1, mode: mode || 64 });
+    return r.insns[0];
+  }
+  {
+    const i1 = disOne('488d3d31110000', 0x140001008);
+    check('RE 反汇编 RIP 相对 lea', i1.text === 'lea rdi, [rip+0x1131]' && i1.memAddr === 0x140002140, JSON.stringify(i1));
+    const i2 = disOne('ff15ab100000', 0x14000100f);
+    check('RE 反汇编间接 call 得到 IAT 地址', i2.text === 'call qword ptr [rip+0x10ab]' && i2.memAddr === 0x1400020c0, JSON.stringify(i2));
+    const i3 = disOne('e816000000', 0x140001015);
+    check('RE 反汇编 call rel32 目标', i3.text === 'call 0x140001030' && i3.target === 0x140001030, JSON.stringify(i3));
+    const i4 = disOne('740e', 0x140001037);
+    check('RE 反汇编 jcc rel8 目标', i4.text === 'je 0x140001047' && i4.target === 0x140001047, JSON.stringify(i4));
+    const i5 = disOne('488b45f8', 0x1000);
+    check('RE 反汇编 rbp 负偏移', i5.text === 'mov rax, qword ptr [rbp-0x8]', JSON.stringify(i5));
+    const i6 = disOne('4c8b442408', 0x1000);
+    check('RE 反汇编 REX.R 扩展寄存器', i6.text === 'mov r8, qword ptr [rsp+0x8]', JSON.stringify(i6));
+    const i7 = disOne('f0480fb11e', 0x1000);
+    check('RE 反汇编 lock cmpxchg', i7.text === 'lock cmpxchg qword ptr [rsi], rbx', JSON.stringify(i7));
+    const i8 = disOne('48b8666c61677b757078', 0x1000);
+    check('RE 反汇编 movabs imm64 精确', i8.text === 'mov rax, 0x7870757b67616c66', JSON.stringify(i8));
+    const un = M.reDisasm(Buffer.from([0x0f, 0x0b, 0xc3]), 0, 0x1000, { count: 2, mode: 64 });
+    check('RE 反汇编 ud2 / ret', un.insns[0].text === 'ud2' && un.insns[1].text === 'ret');
+    const unk = M.reDisasm(Buffer.from([0x06, 0x90]), 0, 0x1000, { count: 2, mode: 64 });
+    check('RE 反汇编未知字节降级 db', unk.insns[0].text === 'db 0x06' && unk.insns[1].text === 'nop', JSON.stringify(unk.insns));
+    check('RE 32 位反汇编', disOne('55', 0x401000, 32).text === 'push ebp' && disOne('89e5', 0x401000, 32).text === 'mov ebp, esp' &&
+      disOne('83ec10', 0x401000, 32).text === 'sub esp, 0x10');
+  }
+
+  const tsec = pi.sections.find(s => s.name === '.text');
+  const rd = M.reDisasm(pe, pi.entry.offset, pi.entry.va, { count: 12, mode: 64, endOffset: tsec.rawOffset + tsec.rawSize });
+  check('RE 反汇编入口指令序列', rd.insns[0].text === 'push rbp' && rd.insns[3].text === 'lea rdi, [rip+0x1131]' &&
+    rd.insns[4].memAddr === 0x1400020c0 && rd.insns[5].text === 'call 0x140001030' && rd.insns[9].text === 'ret',
+    JSON.stringify(rd.insns.map(i => i.text)));
+  const xr = M.reFindXrefs(pe, pi, 0x140002140);
+  check('RE 字符串引用查找', xr.ok && xr.hits.length === 1 && xr.hits[0].addr === 0x140001008, JSON.stringify(xr.hits));
+  const xi = M.reFindXrefs(pe, pi, 0x1400020c0);
+  check('RE IAT 引用查找', xi.hits.length === 1 && xi.hits[0].addr === 0x14000100f && /call/.test(xi.hits[0].text), JSON.stringify(xi.hits));
+  const cut = M.reDisasm(pe, pi.entry.offset, pi.entry.va, { count: 20, mode: 64, endOffset: pi.entry.offset + 1 });
+  check('RE 反汇编 endOffset 截断', cut.done && cut.insns.length === 1 && cut.nextOffset === pi.entry.offset + 1, JSON.stringify(cut.insns));
+
+  const ei = M.reInspect(elf);
+  check('RE 识别 ELF64 x64', ei.ok && ei.format === 'ELF' && ei.bits === 64 && ei.arch === 'x64');
+  check('RE ELF 入口与节', ei.entry.va === 0x401000 && ei.entry.offset === 0x1000 &&
+    ei.sections.some(s => s.name === '.text' && s.executable) && ei.sections.some(s => s.name === '.dynsym'));
+  check('RE ELF 导入导出', ei.imports.some(i => i.name === 'puts') && ei.exports.some(e => e.name === 'main' && e.va === 0x401000),
+    JSON.stringify({ i: ei.imports, e: ei.exports }));
+  check('RE ELF 字符串/overlay', ei.strings.some(s => s.text === 'flag{re_elf_ok}' && s.va === 0x402000) &&
+    !!ei.overlay && ei.overlay.size === 17, JSON.stringify(ei.overlay));
+  check('RE ELF 反汇编 + 引用', (() => {
+    const r = M.reDisasm(elf, ei.entry.offset, ei.entry.va, { count: 4, mode: 64, endOffset: 0x1040 });
+    const x = M.reFindXrefs(elf, ei, 0x402000);
+    return r.insns[2] && r.insns[2].text === 'lea rdi, [rip+0xff5]' && r.insns[2].memAddr === 0x402000 &&
+      x.hits.length === 1 && x.hits[0].addr === 0x401004;
+  })());
+
+  const mi = M.reInspect(macho);
+  check('RE 识别 Mach-O 64 x64', mi.ok && mi.format === 'Mach-O' && mi.bits === 64 && mi.arch === 'x64');
+  check('RE Mach-O 入口/节/字符串', mi.entry.va === 0x100001000 && mi.entry.offset === 0x1000 &&
+    mi.sections.length === 1 && mi.sections[0].name === '__TEXT,__text' && mi.sections[0].executable &&
+    mi.strings.some(s => s.text === 'flag{re_macho_ok}' && s.va === 0x100001020), JSON.stringify({ e: mi.entry, s: mi.sections }));
+  const mr = M.reDisasm(macho, mi.entry.offset, mi.entry.va, { count: 5, mode: 64, endOffset: 0x1040 });
+  check('RE Mach-O 反汇编', mr.insns[2] && mr.insns[2].text === 'lea rdi, [rip+0x15]' && mr.insns[2].memAddr === 0x100001020 &&
+    mr.insns[3].text === 'ret', JSON.stringify(mr.insns.map(i => i.text)));
+
+  check('RE 非可执行文件拒绝', M.reInspect(Buffer.from('hello world')).ok === false);
+  check('RE 截断 PE 不崩溃', (() => { const r = M.reInspect(pe.subarray(0, 0x90)); return r && r.ok === false; })());
+  check('RE 随机 MZ 不崩溃', (() => {
+    const rnd = Buffer.alloc(512); rnd[0] = 0x4D; rnd[1] = 0x5A; rnd.writeUInt32LE(0x80, 0x3C);
+    try { const r = M.reInspect(rnd); return r && typeof r.ok === 'boolean'; } catch (e) { return false; }
+  })());
+  const ape = M.analyze(pe, 're_pe.exe', {});
+  check('分析台 PE 发现带逆向入口', ape.findings.some(f => f.type === 'pe' && f.re === true));
+  const aelf = M.analyze(elf, 're_elf.elf', {});
+  check('分析台 ELF 发现带逆向入口', aelf.findings.some(f => f.type === 'elf' && f.re === true));
+}
 console.log('\n== bzip2 ==');
 {
   const f = fs.readFileSync(path.join(__dirname, 'fixtures', 'bzip2_text.bz2'));

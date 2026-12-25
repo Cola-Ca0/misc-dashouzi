@@ -118,9 +118,10 @@ async function waitCompanion(cp) {
     const connected = await ev(`({
       chips: document.querySelectorAll('.cp-chip.ok').length,
       actions: document.querySelectorAll('[data-cp-run]').length,
+      hasUpx: !!document.querySelector('[data-cp-run="upx.unpack"]'),
       state: document.querySelector('#cp-state').textContent
     })`);
-    if (connected.chips !== 5 || connected.actions < 9) throw new Error('工具/动作列表异常：' + JSON.stringify(connected));
+    if (connected.chips !== 7 || connected.actions < 12 || !connected.hasUpx) throw new Error('工具/动作列表异常：' + JSON.stringify(connected));
 
     // zsteg 全扫
     await ev(`document.querySelector('[data-cp-run="zsteg.scan"]').click()`);
