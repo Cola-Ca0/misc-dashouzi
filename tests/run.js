@@ -1487,6 +1487,131 @@ console.log('\n== 逆向分析 ==');
   const aelf = M.analyze(elf, 're_elf.elf', {});
   check('分析台 ELF 发现带逆向入口', aelf.findings.some(f => f.type === 'elf' && f.re === true));
 }
+console.log('\n== 求解台 ==');
+{
+  const fix = n => fs.readFileSync(path.join(__dirname, 'fixtures', n));
+  const chk = fix('solver_check.exe');
+  const cr = M.solverCheckLoop(chk);
+  check('求解台 校验循环自动求 flag', cr.ok && cr.patterns.length === 1 && cr.patterns[0].flag === 'flag{auto_loop_ok}' &&
+    cr.patterns[0].text === 'flag{auto_loop_ok}' && cr.patterns[0].count === 18 && cr.patterns[0].transform === '(x + 0x15)', JSON.stringify(cr.patterns));
+  const cutBound = Buffer.from(chk);
+  const bi = cutBound.indexOf(Buffer.from([0x83, 0x7d, 0xfc, 0x11]));
+  cutBound[bi + 3] = 0x10;
+  const cr2 = M.solverCheckLoop(cutBound);
+  check('求解台 校验循环短上限补齐完整 flag', cr2.ok && cr2.patterns[0] && cr2.patterns[0].flag === 'flag{auto_loop_ok}' &&
+    cr2.patterns[0].count === 17 && cr2.patterns[0].usedCount === 18 && cr2.patterns[0].notes.length === 1, JSON.stringify(cr2.patterns));
+  const padBound = Buffer.from(chk);
+  padBound[bi + 3] = 0x14;
+  const crPad = M.solverCheckLoop(padBound);
+  check('求解台 循环上限大于 flag 长度（零填充）也能命中', crPad.ok && crPad.patterns[0] && crPad.patterns[0].flag === 'flag{auto_loop_ok}' && crPad.patterns[0].usedCount === 18, JSON.stringify(crPad.patterns));
+  check('求解台 非可执行文件不误报', M.solverCheckLoop(Buffer.from('flag{x}')).ok === false);
+  const hzn = fix('re_pe_hzn.exe'), upx = fix('re_pe_upx.exe');
+  const hi = M.reInspect(hzn);
+  check('求解台 HZN 魔改 UPX 识别', hi.packer.upx.detected && hi.packer.upx.modified && hi.packer.upx.repairable &&
+    hi.packer.upx.fakeMagics[0].token === 'HZN!' && hi.packer.upx.renamedPrefix === 'HZN' && hi.packer.upx.version === '5.00', JSON.stringify(hi.packer.upx));
+  const hf = M.repairUpx(hzn, hi);
+  check('求解台 魔改 UPX 修复回标准字节', hf.ok && hf.verified && eq(hf.bytes, upx) && hf.changes.length === 3 && hf.summary.includes('HZN! → UPX!'), hf.summary || hf.error);
+  check('求解台 标准 UPX 无需修复', (() => { const r = M.repairUpx(upx); return !r.ok && /标准 UPX/.test(r.error); })());
+  const peNoise = Buffer.concat([fix('re_pe.exe'), Buffer.from('5.00\x00ABC!', 'latin1')]);
+  check('求解台 普通 PE 里偶然的 d.dd\0XXX! 不误判 UPX', !M.reInspect(peNoise).packer.upx.detected);
+  const renOnly = Buffer.from(upx);
+  {
+    const s1 = renOnly.toString('latin1').replace(/UPX0/g, 'HZN0').replace(/UPX1/g, 'HZN1');
+    const rb = new Uint8Array(Buffer.from(s1, 'latin1'));
+    const ri = M.reInspect(rb);
+    const rf = M.repairUpx(rb, ri);
+    check('求解台 仅节名改名的 UPX 也能修复', ri.packer.upx.modified && ri.packer.upx.repairable && rf.ok && rf.verified && eq(rf.bytes, upx), rf.error || rf.summary);
+  }
+  const truncFlag = M.solverFlagFind('DASCTF{full_flag_name}');
+  check('求解台 通用前缀不再被截成 CTF{...}', truncFlag.length === 1 && truncFlag[0].flag === 'DASCTF{full_flag_name}' && truncFlag[0].generic && !truncFlag.some(x => x.flag === 'CTF{full_flag_name}'), JSON.stringify(truncFlag));
+  check('求解台 通用前缀开关生效', M.solverFlagFind('XYZ{hello_world}', { generic: false }).length === 0 &&
+    M.solverFlagFind('XYZ{hello_world}', { generic: true }).some(x => x.flag === 'XYZ{hello_world}' && x.generic));
+  const gct = Uint8Array.from(new TextEncoder().encode('XYZ{hello_world}'), b => b ^ 0x33);
+  const gOff = M.solverDecryptSync({ bytes: gct }, { generic: false });
+  const gOn = M.solverDecryptSync({ bytes: gct }, { generic: true });
+  check('求解台 generic 关闭时解密不把疑似当 flag', !gOff.candidates.some(c => c.flags.includes('XYZ{hello_world}')) && gOn.candidates.some(c => c.flags.includes('XYZ{hello_world}')));
+  const nss = M.solverFlagFind('NSSCTF{x_y_z_w}');
+  check('求解台 NSSCTF{x_y_z_w} 不截成 CTF{...}', nss.length === 1 && nss[0].flag === 'NSSCTF{x_y_z_w}' && nss[0].generic, JSON.stringify(nss));
+  const yf = M.solverFlagFind('yourflag{abc_123}');
+  check('求解台 yourflag{...} 保留精确 flag{...}', yf.length === 1 && yf[0].flag === 'flag{abc_123}' && !yf[0].generic, JSON.stringify(yf));
+  const apad = M.solverFlagFind('X'.repeat(5) + 'A'.repeat(21) + 'flag{padded_flag}');
+  check('求解台 A 填充后的 flag 仍精确命中', apad.some(x => x.flag === 'flag{padded_flag}' && !x.generic) && !apad.some(x => x.generic && x.flag.endsWith('flag{padded_flag}')), JSON.stringify(apad));
+  const ff2 = M.solverFlagFind('flagflag{row_data}');
+  check('求解台 flagflag{...} 保留精确 flag{...}', ff2.length === 1 && ff2[0].flag === 'flag{row_data}', JSON.stringify(ff2));
+  const ff = M.solverFlagFind('prefix flag{abc_123} tail DASCTF{hello} nothing');
+  check('求解台 flag 搜索（模板 + 通用前缀）', ff.some(x => x.flag === 'flag{abc_123}' && !x.generic) && ff.some(x => x.flag === 'DASCTF{hello}' && x.generic), JSON.stringify(ff));
+  const revBytes = Buffer.from('}cba{galf', 'latin1');
+  const vv = M.solverTextVariants({ text: '', bytes: revBytes });
+  const longB64 = 'A'.repeat(5000) + Buffer.from('flag{b64_tail_5k}').toString('base64');
+  const longB64Dec = M.solverAutoDecode({ text: longB64 });
+  check('求解台 长 base64 token 走线性解码也能命中', longB64Dec.truncated && longB64Dec.candidates.some(c => c.flags.includes('flag{b64_tail_5k}')), JSON.stringify(longB64Dec.candidates.map(c => c.flags)));
+  check('求解台 文本视图包含逆序字节', !M.flagFindAll(vv[0].text).length && vv.some(v => v.label === '逆序字节' && M.flagFindAll(v.text).includes('flag{abc}')), JSON.stringify(vv.map(v => v.label)));
+  const longText = 'A'.repeat(10000) + ' ' + Buffer.from('flag{long_decode_ok}').toString('base64');
+  const longT0 = Date.now();
+  const longDec = M.solverAutoDecode({ text: longText });
+  check('求解台 长文本解码有界且能扫到片段', longDec.truncated && longDec.candidates.some(c => c.flags.includes('flag{long_decode_ok}')) && Date.now() - longT0 < 8000,
+    'truncated=' + longDec.truncated + ' ms=' + (Date.now() - longT0) + ' n=' + longDec.candidates.length);
+  const dec = M.solverAutoDecode({ text: 'look: ' + Buffer.from('flag{decode_chain_ok}').toString('base64') + ' end' });
+  check('求解台 自动解码命中 base64', dec.ok && dec.candidates.some(c => c.flags.includes('flag{decode_chain_ok}')), JSON.stringify(dec.candidates.slice(0, 2)));
+  const xct = Buffer.from(Array.from('flag{xor_solver_ok}').map(c => c.charCodeAt(0) ^ 0x5a));
+  const dx = M.solverDecryptSync({ text: '', bytes: xct });
+  check('求解台 自动解密 单字节 XOR', dx.candidates.some(c => c.kind === 'xor-single' && c.flags.includes('flag{xor_solver_ok}')), JSON.stringify(dx.candidates.slice(0, 2)));
+  const repKey = Buffer.from('ICE');
+  const repSentence = 'It was the best of times, it was the worst of times, it was the age of wisdom, it was the age of foolishness. ';
+  const repPlain = Buffer.from(repSentence + repSentence + 'flag{repeat_xor_solver_ok}');
+  const repCt = Buffer.from(repPlain.map((b, i) => b ^ repKey[i % repKey.length]));
+  const dr = M.solverDecryptSync({ text: '', bytes: repCt });
+  check('求解台 自动解密 重复密钥 XOR', dr.candidates.some(c => c.kind === 'xor-repeating' && c.flags.includes('flag{repeat_xor_solver_ok}')), JSON.stringify(dr.candidates.slice(0, 2).map(c => ({ k: c.kind, f: c.flags }))));
+  const caes = s => s.replace(/[a-z]/g, c => String.fromCharCode((c.charCodeAt(0) - 97 + 3) % 26 + 97));
+  const dc = M.solverDecryptSync({ text: caes('flag{caesar_solver_ok}') });
+  check('求解台 自动解密 凯撒', dc.candidates.some(c => c.kind === 'caesar' && c.flags.includes('flag{caesar_solver_ok}')), JSON.stringify(dc.candidates.slice(0, 2)));
+  const dcShort = M.solverDecryptSync({ text: caes('flag{123456}') });
+  check('求解台 自动解密 短 flag（仅 4 个字母）凯撒', dcShort.candidates.some(c => c.kind === 'caesar' && c.flags.includes('flag{123456}')), JSON.stringify(dcShort.candidates.slice(0, 2)));
+  const affEnc = (s, a, b) => s.replace(/[a-z]/g, c => String.fromCharCode((a * (c.charCodeAt(0) - 97) + b) % 26 + 97));
+  const da = M.solverDecryptSync({ text: affEnc('flag{affine_solver_ok}', 5, 8) });
+  check('求解台 自动解密 仿射（全 312 键扫描）', da.candidates.some(c => c.kind === 'affine' && c.flags.includes('flag{affine_solver_ok}')), JSON.stringify(da.candidates.filter(c => c.flags.length).slice(0, 2)));
+  const railCt = M.railFence('flag{rail_fence_solver_ok}', 5, false);
+  const drf = M.solverDecryptSync({ text: railCt });
+  check('求解台 自动解密 栅栏（全栏数扫描）', drf.candidates.some(c => c.kind === 'rail-fence' && c.flags.includes('flag{rail_fence_solver_ok}')), JSON.stringify(drf.candidates.filter(c => c.flags.length).slice(0, 2)));
+  const genXor = Uint8Array.from(new TextEncoder().encode('XYZ{xor_generic_key}'), b => b ^ 0xff);
+  const dgx = M.solverDecryptSync({ bytes: genXor });
+  check('求解台 单字节 XOR 全 256 键可命中靠后密钥的通用前缀', dgx.candidates.some(c => c.kind === 'xor-single' && c.flags.includes('XYZ{xor_generic_key}')), JSON.stringify(dgx.candidates.slice(0, 3).map(c => [c.key, c.flags])));
+  const shortPlain = 'flag{short_xor_repeat}';
+  const skey = Buffer.from('ICE');
+  const sct = Uint8Array.from(Array.from(shortPlain), (ch, i) => ch.charCodeAt(0) ^ skey[i % 3]);
+  const dsr = M.solverDecryptSync({ bytes: sct });
+  check('求解台 重复密钥 XOR 短 flag 密文（穷举钥长 + 已知前缀）', dsr.candidates.some(c => (c.kind === 'xor-repeating' || c.kind === 'xor-crib') && c.flags.includes(shortPlain)), JSON.stringify(dsr.candidates.slice(0, 4).map(c => [c.kind, c.key, c.flags])));
+  for (const [plain, key] of [
+    ['flag{this_is_a_longer_flag_for_xor_test_123}', 'KEY1'],
+    ['flag{this_is_a_longer_flag_for_xor_test_123}', 'ABCDEF'],
+    ['flag{this_is_a_longer_flag_for_xor_test_123}', 'KEYLONG9'],
+    ['SUSCTF{abcdefghijklm}', 'ICE'],
+    ['QCTF{abcdefghijklm}', 'ICE'],
+    ['CTF{abcdefghijklm}', 'ICE'],
+    ['XYZ{abcdefghijklm}', 'ICE'],
+    ['flag{W3lc0m3_tO_ReVer$e_3ng1neeR}', 'ICE']
+  ]) {
+    const kb = Buffer.from(key); const ct = Uint8Array.from(Array.from(plain), (ch, i) => ch.charCodeAt(0) ^ kb[i % kb.length]);
+    const rr = M.solverDecryptSync({ bytes: ct });
+    check('求解台 重复密钥 XOR ' + key + ' ← ' + plain.slice(0, 14), rr.candidates.some(c => c.flags.includes(plain)), JSON.stringify(rr.candidates.slice(0, 3).map(c => [c.kind, c.key, c.flags])));
+  }
+
+
+  const c1 = M.solverCalc('2**100');
+  check('求解台 算式大整数幂', c1.dec === '1267650600228229401496703205376' && c1.hex.length > 20);
+  check('求解台 算式进制与校验', M.solverCalc('0xff + 0b1010 + 0o17').dec === '280' && M.solverCalc('0x666c61677b63616c637d').flags.includes('flag{calc}'));
+  check('求解台 算式 pow 模幂与模逆', M.solverCalc('pow(3, 1000, 97)').dec === '36' && M.solverCalc('pow(3, -1, 7)').dec === '5');
+  check('求解台 算式 gcd/mod/优先级', M.solverCalc('gcd(48, 18)').dec === '6' && M.solverCalc('mod(-1, 5)').dec === '4' && M.solverCalc('2 + 3 * 4').dec === '14' && M.solverCalc('-2**2').dec === '-4');
+  check('求解台 算式拒绝除零与过大', (() => { for (const e of ['1/0', '2**9999999', '2**2000000', '1+']) { try { M.solverCalc(e); return false; } catch (err) { /* ok */ } } return true; })());
+  check('求解台 算式操作数 / 模数 / 指数上限', (() => { for (const e of ['gcd(2**70000, 3)', 'pow(2, 5, 2**70000)', 'pow(2, 2**20001, 5)', 'pow(3, 2**1000, 2**20000)']) { try { M.solverCalc(e); return false; } catch (err) { /* ok */ } } return true; })());
+  check('求解台 算式通用前缀标记与嵌套深度', (() => {
+    const r = M.solverCalc('0x' + Buffer.from('XYZ{calc_generic}').toString('hex'));
+    let deep = false;
+    try { M.solverCalc('('.repeat(200) + '1' + ')'.repeat(200)); } catch (e) { deep = /嵌套过深/.test(e.message); }
+    return r.ascii === 'XYZ{calc_generic}' && r.genericFlags.includes('XYZ{calc_generic}') && deep;
+  })());
+  check('求解台 MD5 向量', M.md5Hex('') === 'd41d8cd98f00b204e9800998ecf8427e' && M.md5Hex('abc') === '900150983cd24fb0d6963f7d28e17f72' && M.md5Hex('The quick brown fox jumps over the lazy dog') === '9e107d9d372bb6826bd81d3542a419d6');
+}
 console.log('\n== bzip2 ==');
 {
   const f = fs.readFileSync(path.join(__dirname, 'fixtures', 'bzip2_text.bz2'));
@@ -2273,6 +2398,53 @@ async function checkAsyncFeatures() {
     check('扫描客户端拒绝缺 kind 与非回环地址', noKind && nonLoop);
   } finally {
     globalThis.fetch = realFetch;
+  }
+  console.log('\n== 求解台（异步） ==');
+  {
+    const aesFx = fs.readFileSync(path.join(__dirname, 'fixtures', 'solver_aes.bin'));
+    const ar = await M.solverAesDecrypt(aesFx, ['wrong', '123456']);
+    check('求解台 OpenSSL enc 自动解密（PBKDF2-SHA256/10000）', ar.ok && ar.salted && ar.candidates.some(c => c.password === '123456' && c.flags.includes('flag{aes_openssl_cdp}')), JSON.stringify({ salted: ar.salted, tried: ar.tried, c: ar.candidates.map(c => c.label) }));
+    const arBad = await M.solverAesDecrypt(aesFx, ['nope', 'nope2']);
+    check('求解台 OpenSSL enc 错口令不误报', arBad.candidates.length === 0 && arBad.salted === true && arBad.tried === 2, JSON.stringify(arBad));
+    const arNo = await M.solverAesDecrypt(Buffer.from('plain text'), ['123456']);
+    check('求解台 非 Salted__ 不尝试', arNo.salted === false && arNo.candidates.length === 0);
+    const salt = Buffer.from('0011223344556677', 'hex');
+    const pass = 'legacy42';
+    const md5b = buf => crypto.createHash('md5').update(buf).digest();
+    const passBytes = Buffer.from(pass, 'utf8');
+    let d = Buffer.alloc(0), prev = Buffer.alloc(0);
+    while (d.length < 48) { prev = md5b(Buffer.concat([prev, passBytes, salt])); d = Buffer.concat([d, prev]); }
+    const c = crypto.createCipheriv('aes-256-cbc', d.subarray(0, 32), d.subarray(32, 48));
+    const raw = Buffer.concat([c.update(Buffer.from('flag{legacy_openssl_ok}')), c.final()]);
+    const wrapped = Buffer.concat([Buffer.from('Salted__'), salt, raw]);
+    const arLegacy = await M.solverAesDecrypt(wrapped, ['bad', pass]);
+    check('求解台 OpenSSL enc 旧版 MD5/1 自动解密', arLegacy.candidates.some(c => c.password === pass && c.flags.includes('flag{legacy_openssl_ok}')), JSON.stringify(arLegacy.candidates.map(c => c.label)));
+    const arEmbed = await M.solverAesDecrypt(Buffer.concat([Buffer.from('xx'), aesFx, Buffer.from(' trailing')]), ['123456']);
+    check('求解台 OpenSSL enc 嵌入密文 + 尾部数据可截断解出', arEmbed.candidates.some(c => c.flags.includes('flag{aes_openssl_cdp}')), JSON.stringify(arEmbed.candidates.map(c => c.label)));
+    const arLabel = await M.solverAesDecrypt({ text: 'cipher: ' + aesFx.toString('base64') + ' end' }, ['123456']);
+    check('求解台 OpenSSL enc 从带标签文本里提取 Base64', arLabel.candidates.some(c => c.flags.includes('flag{aes_openssl_cdp}')));
+    const arHexLabel = await M.solverAesDecrypt({ text: 'hex = ' + aesFx.toString('hex') + ' #' }, ['123456']);
+    check('求解台 OpenSSL enc 从带标签文本里提取 Hex', arHexLabel.candidates.some(c => c.flags.includes('flag{aes_openssl_cdp}')));
+    for (const extra of [16, 17]) {
+      const tr = Buffer.concat([aesFx, Buffer.alloc(extra, 0x58)]);
+      const arr = await M.solverAesDecrypt(tr, ['123456']);
+      check('求解台 OpenSSL enc 尾部多 ' + extra + ' 字节也能截回', arr.candidates.some(c => c.flags.includes('flag{aes_openssl_cdp}')), JSON.stringify(arr.candidates.map(c => c.label)));
+    }
+    const longPlain = 'flag{wrapped_lines_ok}\n' + 'B'.repeat(120);
+    const encLong = await M.cipherApply({ algorithm: 'AES-CBC', direction: 'encrypt', key: '123456', keySource: 'openssl', encWidth: 256, encHash: 'SHA-256', iterations: 10000, saltBytes: 8, salt: '0011223344556677', input: new TextEncoder().encode(longPlain) });
+    const b64wrapped = Buffer.from(encLong.bytes).toString('base64');
+    const wrappedText = '密文：\n' + b64wrapped.replace(/(.{64})/g, '$1\n');
+    const arWrap = await M.solverAesDecrypt({ text: wrappedText }, ['123456']);
+    check('求解台 OpenSSL enc 带标签的折行 Base64 也能解', arWrap.candidates.some(c => c.flags.includes('flag{wrapped_lines_ok}')), JSON.stringify(arWrap.candidates.map(c => c.label)));
+    const hexWrapped = 'hex:\n' + Buffer.from(encLong.bytes).toString('hex').replace(/(.{64})/g, '$1\n');
+    const arHexWrap = await M.solverAesDecrypt({ text: hexWrapped }, ['123456']);
+    check('求解台 OpenSSL enc 带标签的折行 Hex 也能解', arHexWrap.candidates.some(c => c.flags.includes('flag{wrapped_lines_ok}')));
+    const arSmall = await M.solverAesDecrypt(aesFx, ['123456'], { maxBytes: 32 });
+    check('求解台 OpenSSL enc 超大密文跳过并提示', arSmall.candidates.length === 0 && String(arSmall.note || '').includes('跳过'), JSON.stringify(arSmall));
+    const arB64 = await M.solverAesDecrypt({ text: aesFx.toString('base64') }, ['123456']);
+    check('求解台 OpenSSL enc 支持 Base64 文本输入', arB64.candidates.some(c => c.flags.includes('flag{aes_openssl_cdp}')));
+    const h = await M.solverHashes('abc');
+    check('求解台 SHA-512 哈希向量', h.sha512 === 'ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f');
   }
 }
 

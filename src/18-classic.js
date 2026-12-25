@@ -132,12 +132,13 @@
       cands.push({ key, text: dec, score: englishScore(dec), keyLength: L });
     }
     cands.sort((a, b) => b.score - a.score);
+    const lim = Math.max(1, Math.min(100, (opts && opts.limit) || 5));
     const out = [], seen = new Set();
     for (const c of cands) {
       if (seen.has(c.text)) continue;
       seen.add(c.text);
       out.push(c);
-      if (out.length >= 5) break;
+      if (out.length >= lim) break;
     }
     return { candidates: out };
   }
@@ -261,7 +262,7 @@
   }
 
   // ---------- 凯撒 / 仿射 / 栅栏（穷举） ----------
-  function caesarSolve(text) {
+  function caesarSolve(text, limit) {
     const src = String(text == null ? '' : text);
     const out = [];
     for (let s = 0; s < 26; s++) {
@@ -269,7 +270,7 @@
       out.push({ key: String(s), text: dec, score: englishScore(dec) });
     }
     out.sort((a, b) => b.score - a.score);
-    return { candidates: out.slice(0, 5) };
+    return { candidates: out.slice(0, Math.max(1, Math.min(26, limit || 5))) };
   }
 
   function affineDecryptText(text, aInv, b) {
@@ -285,7 +286,7 @@
     return out;
   }
 
-  function affineSolve(text) {
+  function affineSolve(text, limit) {
     const src = String(text == null ? '' : text);
     const out = [];
     for (const a of [1, 3, 5, 7, 9, 11, 15, 17, 19, 21, 23, 25]) {
@@ -297,10 +298,10 @@
       }
     }
     out.sort((a, b) => b.score - a.score);
-    return { candidates: out.slice(0, 5) };
+    return { candidates: out.slice(0, Math.max(1, Math.min(312, limit || 5))) };
   }
 
-  function railFenceSolve(text) {
+  function railFenceSolve(text, limit) {
     const src = String(text == null ? '' : text);
     if (typeof MDZ.railFence !== 'function') throw new Error('缺少 railFence（12-encode.js 未加载）');
     const maxRails = Math.min(16, Math.max(2, src.length));
@@ -310,7 +311,7 @@
       out.push({ key: String(r), text: dec, score: englishScore(dec) });
     }
     out.sort((a, b) => b.score - a.score);
-    return { candidates: out.slice(0, 5) };
+    return { candidates: out.slice(0, Math.max(1, Math.min(16, limit || 5))) };
   }
 
   function classicSolve(method, params) {
@@ -319,9 +320,9 @@
     switch (method) {
       case 'vigenere': return vigenereSolve(text, params);
       case 'substitution': return substitutionSolve(text, params);
-      case 'caesar': return caesarSolve(text);
-      case 'affine': return affineSolve(text);
-      case 'rail-fence': return railFenceSolve(text);
+      case 'caesar': return caesarSolve(text, params.limit);
+      case 'affine': return affineSolve(text, params.limit);
+      case 'rail-fence': return railFenceSolve(text, params.limit);
       default: throw new Error('未知求解方法：' + method);
     }
   }

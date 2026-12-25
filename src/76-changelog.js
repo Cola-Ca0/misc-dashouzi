@@ -86,7 +86,21 @@
         '壳与编译器指纹：UPX（UPX! 魔数 / UPX 节名 / 版本 / 疑似魔改）、ASPack / MPRESS / VMProtect / Themida / Enigma / PECompact 等节名特征；MSVC / GCC / Clang / Go / Rust',
         'x86 / x86-64 常用指令子集线性反汇编：入口点或任意地址起、分支/调用目标点击跳转、字符串 / 导入(IAT) / 导出符号注释、未知字节降级 db；字符串与导入槽「找引用」',
         'UPX 脱壳：检测 + 一键脱壳（companion 0.9.0 调本机 upx.exe -d），产物自动载入逆向页并送分析台、标出原入口点 OEP；失败原样显示 UPX 报错（NotPacked / CantUnpack 魔改提示）；无 companion 时给手动命令',
+        '脱壳导出：逆向页「导出当前文件」把当前载入的字节原样下载；脱壳成功后按钮变为高亮的「导出脱壳文件（给 IDA）」，直接保存解壳产物（没有扩展名的 PE 自动补 .exe），拖进 IDA / Ghidra 即可分析',
+        '魔改 UPX 检测与自动修复：改名魔数（如 5.00\0HZN!）与同名改节名（HZN0–HZN2）→ 一键改回 UPX! / UPX0–UPX2 再调 upx -d 脱壳',
+        '静态校验循环自动求解：识别逐字节查表校验并反推 flag，结果卡片显示表地址 / 变换 / 密钥，可一键复制或送求解台',
         '分析台 PE / ELF / Mach-O 发现带「逆向分析」入口；只做静态分析、不运行样本；不做反编译 / ARM / .NET / APK'
+      ]
+    },
+    {
+      group: '求解台',
+      items: [
+        '一键求解：查找 flag（侧栏模板 + 可选任意 前缀{...}；文本 / 原始字节 / UTF-16LE / 逆序 / 解码与解密候选 / 校验循环 / 运行输出汇总）+ 自动解码 + 自动解密；命中的 flag 带来源、一键复制',
+        '自动解码：复用编码爆破（常见 Base/Hex/URL/HTML/Unicode/ROT/Atbash/摩斯/培根 + 常见换表 + 多层链），按可读性 + flag 命中排序；点候选可载入输入继续求解',
+        '自动解密：XOR 单字节 / 重复密钥、古典密码（凯撒 / 仿射 / 栅栏 / 维吉尼亚 / 单表替换）、OpenSSL enc Salted__（旧版 MD5/1 与新版 PBKDF2-SHA256/10000，AES-256-CBC；旧版另试 AES-128-CBC；口令 = 分析线索 → 字典 → 内置弱口令）',
+        '运行计算：JS 片段（离线 Worker，5s 超时，console.log/print/input/bytes）、Python 片段与题目文件（companion 0.10.0 本机执行；.py/.js/.sh/.bat/.cmd/.exe/.ps1）、算式/哈希（BigInt、pow/gcd/mod/abs/min/max、模逆、10/16/2/8 进制与可读 ASCII、MD5/SHA-1/SHA-256/SHA-512）；输出自动搜 flag 并可作新输入',
+        '静态校验循环自动求解：识别「输入字节 → 加减/异或常量或再异或循环密钥 → 与静态表比较」并反推 flag；循环上限不足时用表里下一项补齐完整 flag（逆向页 + 求解台）',
+        '边界：JS 片段在 Worker 内执行（无 DOM），不是网络沙箱；Python / 题目文件运行会真实执行本机代码（仅可信本地赛题）；解码/解密为启发式候选；原始 AES 仍需到「加密 / 解密」页手动填密钥'
       ]
     },
     {
@@ -109,6 +123,24 @@
   ];
 
   const CHANGELOG = [
+    {
+      version: '1.7.0', date: '2026-12-25', title: '求解台：查找 flag / 自动解码 / 自动解密 / 运行计算 + 静态自动化',
+      added: [
+        '新顶层「求解台」页：输入当前文件 / 选择文件 / 粘贴文本 → 一键求解（flag 查找 + 自动解码 + 自动解密）；flag 汇总带来源并可复制',
+        '自动解码：复用编码爆破（常见 Base/Hex/URL/HTML/Unicode/ROT/Atbash/摩斯/培根 + 常见换表 + 多层链），候选按可读性 + flag 命中排序，点候选载入输入继续求解',
+        '自动解密：XOR 单字节 / 重复密钥（文本 / Hex / Base64 / 原始字节）、古典密码（凯撒 / 仿射 / 栅栏 / 维吉尼亚 / 单表替换）、OpenSSL enc Salted__（旧版 MD5/1 + 新版 PBKDF2-SHA256/10000 · AES-256-CBC；口令 = 分析线索 → 用户字典 → 内置弱口令）',
+        '运行计算：JS 片段（离线 Worker，5s 超时，console.log/print/input/bytes/name）、Python 片段与题目文件（companion 0.10.0 本机执行）、算式 / 哈希（BigInt 运算、pow/gcd/mod/abs/min/max、pow(a,-1,m)、10/16/2/8 进制与可读 ASCII、MD5/SHA-1/SHA-256/SHA-512）',
+        '静态校验循环自动求解（src/58-solver.js solverCheckLoop）：逐字节查表校验反推输入并校验 flag；循环上限少于表长时自动用下一项补齐（如缺 }）；逆向页卡片 + 求解台结果',
+        '魔改 UPX 检测与自动修复（repairUpx）：识别改名魔数 / 节名（HZN! / HZN0–HZN2 等），改回 UPX! / UPX0–UPX2 后再调本机 upx -d；成功自动载入解壳产物并送分析台',
+        '脱壳导出（给 IDA）：逆向页工具栏新增「导出当前文件」，脱壳成功后变为高亮的「导出脱壳文件（给 IDA）」，把解壳产物原样下载（没有扩展名的 PE 自动补 .exe），可直接拖进 IDA / Ghidra',
+        'companion.py 0.10.0：internal 动作 run.python（fields.code + 上传输入文件 + stdin_b64）与 run.file（.py/.js/.sh/.bat/.cmd/.exe/.ps1 本机执行）；新增合成 fixtures re_pe_hzn.exe / solver_check.exe / solver_aes.bin'
+      ],
+      fixed: [
+        'UPX 指纹支持改名魔数（5.00\0HZN!）与改名节名（同前缀 + 0/1/2）检测，摘要标记「可修复」',
+        '通用 flag 前缀收紧为字母数字/下划线/连字符正文（≥4 字节）并加词边界；XOR 候选过滤要求高可打印率，避免在二进制上刷出大量疑似 flag',
+        'companion 运行 Python 片段时输入文件若叫 snippet.py 会自动改名，避免覆盖脚本'
+      ]
+    },
     {
       version: '1.6.0', date: '2026-12-25', title: '逆向分析：结构解析 / 反汇编 / UPX 脱壳',
       added: [

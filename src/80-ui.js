@@ -83,6 +83,8 @@
   const branchBySource = new WeakMap();
   let crackApi = null; // 由 bindCrack 注册：分析台的「去爆破」按钮用
   let reApi = null;    // 由 bindRe 注册：分析台的「逆向分析」按钮用
+  let solverApi = null; // 由 bindSolver 注册：逆向页「去求解台」用
+  let solverOnShow = null;
   let loadSeq = 0, analyzeSeq = 0, renderSeq = 0;
 
   function esc(s) {
@@ -97,6 +99,15 @@
   }
   function safeName(name) {
     return String(name || 'artifact.bin').replace(/[\\/:*?"<>|]+/g, '_').slice(0, 160);
+  }
+  // RE 导出名：没有扩展名的 PE 补 .exe，方便拖进 IDA / Ghidra 直接识别
+  function execExportName(name, info) {
+    const n = String(name || 'input.bin').replace(/^.*[\\/]/, '').trim() || 'input.bin';
+    if (/\.[A-Za-z0-9]{1,8}$/.test(n)) return n;
+    if (info && info.format === 'PE') return n + '.exe';
+    if (info && info.format === 'ELF') return n + '.elf';
+    if (info && info.format === 'Mach-O') return n + '.macho';
+    return n;
   }
   function dl(name, bytes, mime) {
     try {
@@ -366,6 +377,14 @@
         'if(d.kind==="crypto-xor"){self.postMessage({id:d.id,ok:true,result:MDZ.xorSolve(d.mode,d.params)});return;}',
         'if(d.kind==="brute-codec"){var flag=MDZ.getFlagFormat();MDZ.setFlagFormat(d.flagFormat);',
         'try{self.postMessage({id:d.id,ok:true,result:MDZ.bruteDecode(d.text)});}finally{MDZ.setFlagFormat(flag);}return;}',
+        'if(d.kind==="solver-decode"){var sff=MDZ.getFlagFormat();MDZ.setFlagFormat(d.flagFormat||"flag{}");',
+        'try{self.postMessage({id:d.id,ok:true,result:MDZ.solverAutoDecode(d.input,{limit:40,generic:d.generic})});}finally{MDZ.setFlagFormat(sff);}return;}',
+        'if(d.kind==="solver-decrypt"){var dff=MDZ.getFlagFormat();MDZ.setFlagFormat(d.flagFormat||"flag{}");',
+        'try{self.postMessage({id:d.id,ok:true,result:MDZ.solverDecryptSync(d.input,{generic:d.generic})});}finally{MDZ.setFlagFormat(dff);}return;}',
+        'if(d.kind==="solver-check"){var cff=MDZ.getFlagFormat();MDZ.setFlagFormat(d.flagFormat||"flag{}");',
+        'try{self.postMessage({id:d.id,ok:true,result:MDZ.solverCheckLoop(d.bytes,{generic:d.generic})});}finally{MDZ.setFlagFormat(cff);}return;}',
+        'if(d.kind==="solver-calc"){try{self.postMessage({id:d.id,ok:true,result:MDZ.solverCalc(d.expr)});}catch(err){self.postMessage({id:d.id,ok:false,error:String(err&&err.message||err)});}return;}',
+        'if(d.kind==="solver-hashes"){MDZ.solverHashes(d.bytes).then(function(r){self.postMessage({id:d.id,ok:true,result:r});},function(err){self.postMessage({id:d.id,ok:false,error:String(err&&err.message||err)});});return;}',
         'if(d.kind==="audio-spectrum"){var pcm=cached(d);pcm.value=pcm.value||MDZ.audioPCMValue(pcm);',
         'var sp=MDZ.spectrogramPixels(MDZ.spectrogram(pcm,{fftSize:d.fftSize}));',
         'if(d.wave)sp.wave=MDZ.waveform(pcm,1200);self.postMessage({id:d.id,ok:true,result:sp},[sp.pixels.buffer]);return;}',
@@ -2679,6 +2698,26 @@
         const ui = M.reInspect(M.b64decode(ufx.b64));
         check('RE UPX 特征识别', ui.ok && ui.packer.upx.detected && ui.packer.upx.standard && ui.packer.upx.version === '5.00');
       }
+      const scfx = (S.fixtures || []).find(x => x.name === 'solver_check.exe');
+      if (scfx) {
+        const sc = M.solverCheckLoop(M.b64decode(scfx.b64));
+        check('求解台 校验循环自动求 flag', sc.ok && sc.patterns.length === 1 && sc.patterns[0].flag === 'flag{auto_loop_ok}');
+      }
+      const hfx = (S.fixtures || []).find(x => x.name === 're_pe_hzn.exe');
+      if (hfx) {
+        const hb = M.b64decode(hfx.b64);
+        const hi2 = M.reInspect(hb);
+        const hf2 = M.repairUpx(hb, hi2);
+        check('求解台 魔改 UPX 识别与修复', hi2.packer.upx.detected && hi2.packer.upx.repairable && hf2.ok && hf2.verified);
+      }
+      check('求解台 MD5 / 算式', M.md5Hex('abc') === '900150983cd24fb0d6963f7d28e17f72' && M.solverCalc('pow(3, 1000, 97)').dec === '36' && M.solverCalc('0x666c61677b63616c637d').flags.includes('flag{calc}'));
+      const xctest = M.solverDecryptSync({ text: '', bytes: Uint8Array.from(new TextEncoder().encode('flag{solver_self}'), b => b ^ 0x5a) });
+      check('求解台 自动解密单字节 XOR', xctest.candidates.some(c => c.flags.includes('flag{solver_self}')));
+      const afx2 = (S.fixtures || []).find(x => x.name === 'solver_aes.bin');
+      if (afx2) {
+        const ar = await M.solverAesDecrypt(M.b64decode(afx2.b64), ['wrong', '123456']);
+        check('求解台 OpenSSL enc 自动解密', ar.ok && ar.candidates.some(c => c.flags.includes('flag{aes_openssl_cdp}')));
+      }
       const tiny = { width: 2, height: 1, channels: { R: Uint8Array.from([1, 2]), G: Uint8Array.from([3, 4]), B: Uint8Array.from([5, 6]), A: Uint8Array.from([255, 255]) } };
       const bmp = M.encodeBMP(tiny);
       const ed = M.editBMPDims(bmp, 7, 9);
@@ -3167,8 +3206,9 @@
       $('#pane-web').style.display = view === 'web' ? 'flex' : 'none';
       $('#pane-crack').style.display = view === 'crack' ? 'flex' : 'none';
       $('#pane-re').style.display = view === 're' ? 'flex' : 'none';
+      $('#pane-solver').style.display = view === 'solver' ? 'flex' : 'none';
       $('#pane-about').style.display = view === 'about' ? 'block' : 'none';
-      $('#pv').style.display = (view === 'about' || view === 'codec' || view === 'web' || view === 'crack' || view === 're') ? 'none' : '';
+      $('#pv').style.display = (view === 'about' || view === 'codec' || view === 'web' || view === 'crack' || view === 're' || view === 'solver') ? 'none' : '';
       $('#filters').style.display = (view === 'analysis' && state.items.some(x => x.result)) ? '' : 'none';
       if (view === 'nodes') {
         renderBranches();
@@ -3182,6 +3222,8 @@
         if (crackOnShow) crackOnShow();
       } else if (view === 're') {
         if (reOnShow) reOnShow();
+      } else if (view === 'solver') {
+        if (solverOnShow) solverOnShow();
       } else if (view === 'analysis') {
         if (state.result) pvShowResult(state.result);
         mirrorCompanionToAnalysis();
@@ -4652,10 +4694,13 @@
     const disEntry = $('#re-dis-entry'), disNext = $('#re-dis-next');
     const disNote = $('#re-dis-note'), disList = $('#re-dis-list'), xrefsEl = $('#re-xrefs');
     const useCurrentBtn = $('#re-use-current'), pickBtn = $('#re-pick'), reFile = $('#re-file');
+    const exportBtn = $('#re-export'), exportNote = $('#re-export-note');
+    const autoCard = $('#re-auto-card'), autoDetail = $('#re-auto-detail'), autoResult = $('#re-auto-result');
+    const autoCopy = $('#re-auto-copy'), autoToSolver = $('#re-auto-to-solver');
 
     let reBytes = null, reName = '', reInfo = null, reLoaded = false;
     let maps = { symbol: new Map(), importSlot: new Map(), strings: new Map() };
-    let lastDis = null, upxBusy = false;
+    let lastDis = null, upxBusy = false, autoFlag = '';
 
     function setNote(el, text, bad) {
       if (!el) return;
@@ -4669,6 +4714,29 @@
       if (/^0x[0-9a-f]+$/i.test(s)) return parseInt(s, 16);
       if (/^[0-9]+$/.test(s)) return parseInt(s, 10);
       return NaN;
+    }
+
+    // 静态自动求解：识别「逐字节查表校验循环」反推输入（只针对经典模式，失败静默）
+    function runAutoCheck(bytes) {
+      autoFlag = '';
+      autoCard.hidden = true;
+      autoResult.innerHTML = '';
+      autoDetail.textContent = '';
+      if (!bytes || bytes.length > 16 * 1024 * 1024) return;
+      try {
+        const r = M.solverCheckLoop(bytes, { maxInsns: 20000, timeMs: 300 });
+        const pats = (r && r.ok && r.patterns) || [];
+        if (!pats.length) return;
+        autoFlag = pats[0].flag || '';
+        autoDetail.textContent = '识别到 ' + pats.length + ' 个逐字节查表校验循环 · 可静态反推输入';
+        autoResult.innerHTML = pats.slice(0, 4).map((p, i) =>
+          `<div><span class="k">flag${i ? ' ' + (i + 1) : ''}</span><span class="v"><b>${esc(p.flag)}</b></span></div>` +
+          `<div><span class="k">表地址</span><span class="v">${hx(p.tableVa)} · 循环 ${p.count} 项${p.usedCount > p.count ? '（用表里第 ' + p.usedCount + ' 项补齐）' : ''}</span></div>` +
+          `<div><span class="k">变换</span><span class="v">${esc(p.transform)}${p.key ? ' · 密钥 "' + esc(p.key) + '"' : ''}</span></div>` +
+          (p.notes && p.notes.length ? `<div><span class="k">备注</span><span class="v">${esc(p.notes.join('；'))}</span></div>` : '')
+        ).join('');
+        autoCard.hidden = false;
+      } catch (e) { /* 自动识别失败不影响逆向页 */ }
     }
 
     function buildMaps() {
@@ -4852,19 +4920,26 @@
       if (hits.length) jumpToAddr(hits[0].addr);
     }
 
-    function reLoad(bytes, name) {
+    function reLoad(bytes, name, opts) {
       let b;
       try { b = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes); } catch (e) { setNote(actionNote, '无效的文件数据', true); return; }
+      const unpacked = !!(opts && opts.unpacked);
       reBytes = b;
       reName = name || 'input.bin';
       reInfo = M.reInspect(b);
       reLoaded = !!(reInfo && reInfo.ok);
       lastDis = null;
+      autoFlag = ''; autoCard.hidden = true; autoResult.innerHTML = ''; autoDetail.textContent = '';
       xrefsEl.hidden = true; xrefsEl.innerHTML = '';
       disList.innerHTML = ''; disNote.textContent = ''; disNext.disabled = true; disStart.value = '';
       strFilter.value = '';
       setNote(actionNote, '');
       setNote(upxNote, '');
+      setNote(exportNote, '');
+      exportBtn.disabled = !(b && b.length);
+      exportBtn.textContent = unpacked ? '导出脱壳文件（给 IDA）' : '导出当前文件';
+      exportBtn.classList.toggle('btn', unpacked);
+      exportBtn.classList.toggle('primary', unpacked);
       upxRun.disabled = false;
       fileNote.textContent = reName + ' · ' + fmtSize(b.length) + (reLoaded ? ` · ${reInfo.format} ${reInfo.arch} ${reInfo.bits}` : '');
       if (!reLoaded) {
@@ -4888,18 +4963,31 @@
       const upx = reInfo.packer && reInfo.packer.upx;
       if (upx && upx.detected) {
         upxCard.hidden = false;
-        upxTitle.textContent = upx.standard
-          ? ('检测到 UPX 壳' + (upx.version ? '（UPX ' + upx.version + '）' : ''))
-          : '疑似 UPX 壳（可能被魔改）';
-        upxDetail.textContent = (upx.evidence || []).join(' · ') + (upx.standard ? ' · 可按标准 UPX 尝试脱壳' : ' · 标准 upx -d 可能会失败');
-        upxManual.textContent = '手动命令：upx -d -o unpacked.bin "<文件>"' + (upx.standard ? '' : '（魔改 UPX 需先修复 UPX! 魔数或节名）');
+        if (upx.standard) {
+          upxTitle.textContent = '检测到 UPX 壳' + (upx.version ? '（UPX ' + upx.version + '）' : '');
+          upxDetail.textContent = (upx.evidence || []).join(' · ') + ' · 可按标准 UPX 尝试脱壳';
+          upxManual.textContent = '手动命令：upx -d -o unpacked.bin "<文件>"';
+          upxRun.textContent = 'UPX 脱壳';
+        } else if (upx.repairable) {
+          const fm = (upx.fakeMagics && upx.fakeMagics[0]) || null;
+          upxTitle.textContent = '检测到魔改 UPX 壳（可自动修复：' + (fm ? fm.token : 'UPX?') + ' → UPX!）';
+          upxDetail.textContent = (upx.evidence || []).join(' · ') + ' · 点按钮会先把改名的魔数 / 节名改回 UPX，再调本机 upx -d';
+          upxManual.textContent = '手动：先把魔数与节名改回 UPX! / UPX0–UPX2，再执行 upx -d -o unpacked.bin "<文件>"（本页会按检测结果自动修复）';
+          upxRun.textContent = '修复 UPX 头并脱壳';
+        } else {
+          upxTitle.textContent = '疑似 UPX 壳（可能被魔改）';
+          upxDetail.textContent = (upx.evidence || []).join(' · ') + ' · 标准 upx -d 可能会失败';
+          upxManual.textContent = '手动命令：upx -d -o unpacked.bin "<文件>"（魔改 UPX 需先修复 UPX! 魔数或节名）';
+          upxRun.textContent = 'UPX 脱壳';
+        }
         setNote(upxNote, state.companion && state.companion.token
-          ? 'companion 已配置，可一键脱壳'
+          ? (upx.repairable ? 'companion 已配置，可一键修复并脱壳' : 'companion 已配置，可一键脱壳')
           : '一键脱壳需先连接 companion（Web 扫描页 / 分析台）；也可按下面命令手动脱');
       } else {
         upxCard.hidden = true;
       }
       subNote.textContent = reInfo.format + ' · ' + reInfo.bits + ' 位' + (reInfo.entry && reInfo.entry.va != null ? ' · 入口 ' + hx(reInfo.entry.va) : '');
+      runAutoCheck(b);
       showReView('overview');
     }
 
@@ -4911,22 +4999,40 @@
         return;
       }
       upxBusy = true; upxRun.disabled = true;
-      setNote(upxNote, '准备发送给 companion…');
+      const reqBytes = reBytes, reqName = reName, reqInfo = reInfo;
+      const stale = () => reBytes !== reqBytes || reName !== reqName;
+      let sendBytes = reqBytes, fixSummary = '';
       try {
-        const data_b64 = await M.b64encodeAsync(reBytes, p => setNote(upxNote, '编码 ' + Math.round(p * 100) + '%…'));
-        if (data_b64 == null) { setNote(upxNote, '已取消'); return; }
-        setNote(upxNote, '脱壳中…');
-        const res = await M.companionRun(c.url, c.token, { tool: 'upx', action: 'upx.unpack', name: reName, data_b64 });
+        const upxNow = reqInfo && reqInfo.packer && reqInfo.packer.upx;
+        if (upxNow && upxNow.modified && upxNow.repairable) {
+          const fix = M.repairUpx(reqBytes, reqInfo);
+          if (!fix || !fix.ok) {
+            setNote(upxNote, 'UPX 头修复失败：' + ((fix && fix.error) || '未知错误'), true);
+            return;
+          }
+          sendBytes = fix.bytes;
+          fixSummary = fix.summary || '已修复 UPX 头';
+          setNote(upxNote, '已自动修复：' + fixSummary + ' · 准备发送给 companion…');
+        } else {
+          setNote(upxNote, '准备发送给 companion…');
+        }
+        const data_b64 = await M.b64encodeAsync(sendBytes, p => { if (!stale()) setNote(upxNote, '编码 ' + Math.round(p * 100) + '%…'); });
+        if (data_b64 == null) { if (!stale()) setNote(upxNote, '已取消'); return; }
+        if (stale()) return;
+        setNote(upxNote, fixSummary ? '已修复并发送，脱壳中…' : '脱壳中…');
+        const res = await M.companionRun(c.url, c.token, { tool: 'upx', action: 'upx.unpack', name: reqName, data_b64 });
+        if (stale()) return;
         const errTxt = String(res.stderr || res.stdout || '').trim();
         if (res.exit === 0 && res.artifacts && res.artifacts.length) {
           let out = null;
           try { out = M.b64decode(res.artifacts[0].b64 || ''); } catch (e) { out = null; }
           if (!out || !out.length) throw new Error('upx 返回了空产物');
-          const beforeVa = reInfo.entry && reInfo.entry.va != null ? hx(reInfo.entry.va) : '?';
-          const outName = 'unpacked-' + reName.replace(/^.*[\\/]/, '');
-          reLoad(out, outName);
+          const beforeVa = reqInfo.entry && reqInfo.entry.va != null ? hx(reqInfo.entry.va) : '?';
+          const outName = 'unpacked-' + reqName.replace(/^.*[\\/]/, '');
+          reLoad(out, outName, { unpacked: true });
           const newVa = reInfo.ok && reInfo.entry && reInfo.entry.va != null ? hx(reInfo.entry.va) : '?';
-          setNote(actionNote, `脱壳成功：${outName}（原入口点 OEP ${newVa}，脱壳前 ${beforeVa}）· 已载入逆向页并送分析台`);
+          setNote(actionNote, (fixSummary ? '脱壳成功（已自动修复 UPX 头：' + fixSummary + '）：' : '脱壳成功：') +
+            `${outName}（原入口点 OEP ${newVa}，脱壳前 ${beforeVa}）· 已载入逆向页并送分析台 · 可点「导出脱壳文件（给 IDA）」保存`);
           try { analyzeBytes(out, outName); } catch (e) { /* ignore */ }
         } else {
           let hint = '脱壳失败（upx 退出码 ' + res.exit + '）';
@@ -4935,6 +5041,7 @@
           setNote(upxNote, hint + (errTxt ? ' · ' + errTxt.replace(/\s+/g, ' ').slice(-240) : ''), true);
         }
       } catch (e) {
+        if (stale()) return;
         let msg = String(e && e.message || e);
         if (/upx/i.test(msg) && /未安装|不在 PATH|未知工具/.test(msg)) msg += ' · 确认本机 upx.exe 在 PATH / companion 同目录，或 companion 已重启到 0.9.0';
         else if (/连不上 companion/i.test(msg)) msg += ' · 先启动 companion 并在 Web 扫描页 / 分析台连接';
@@ -4948,6 +5055,13 @@
     useCurrentBtn.addEventListener('click', () => {
       if (!state.bytes) { setNote(actionNote, '分析台还没有文件', true); return; }
       reLoad(state.bytes, (state.result && state.result.name) || (state.file && state.file.name) || 'input.bin');
+    });
+    exportBtn.addEventListener('click', () => {
+      if (!reBytes || !reBytes.length) { setNote(exportNote, '还没有可导出的文件', true); return; }
+      const name = execExportName(reName, reInfo);
+      const ok = dl(name, reBytes);
+      if (ok) setNote(exportNote, '已导出 ' + safeName(name) + '（' + fmtSize(reBytes.length) + '）· 可直接拖进 IDA');
+      else setNote(exportNote, '导出失败', true);
     });
     pickBtn.addEventListener('click', () => reFile.click());
     reFile.addEventListener('change', () => {
@@ -4978,6 +5092,18 @@
       if (jumpBtn) { showReView('disasm'); jumpToAddr(Number(jumpBtn.dataset.reJump)); }
     });
 
+    autoCopy.addEventListener('click', async () => {
+      if (!autoFlag) return;
+      const ok = await copyText(autoFlag);
+      autoCopy.textContent = ok ? '已复制' : '复制失败';
+      setTimeout(() => { if (autoCopy.isConnected) autoCopy.textContent = '复制 flag'; }, 1200);
+    });
+    autoToSolver.addEventListener('click', () => {
+      if (!reBytes) return;
+      if (solverApi && solverApi.load) solverApi.load(reBytes, reName);
+      $('#viewtabs [data-view="solver"]').click();
+    });
+
     subBtns.strings.disabled = true;
     subBtns.disasm.disabled = true;
     summaryEl.innerHTML = '<div class="codec-note">还没有载入可执行文件。点「使用当前文件」，或在分析台找到 PE / ELF / Mach-O 后点「逆向分析」。</div>';
@@ -4987,6 +5113,758 @@
         const info = M.reInspect(state.bytes);
         if (info && info.ok) reLoad(state.bytes, (state.result && state.result.name) || (state.file && state.file.name) || 'input.bin');
       }
+    };
+  }
+
+  // ---------- 求解台（查找 flag / 自动解码 / 自动解密 / 运行计算） ----------
+  function bindSolver() {
+    const pane = $('#pane-solver');
+    if (!pane) return;
+    const inputEl = $('#solver-input'), sourceNote = $('#solver-source-note'), genericEl = $('#solver-generic-flag');
+    const statusEl = $('#solver-status'), flagsEl = $('#solver-flags');
+    const useCurrentBtn = $('#solver-use-current'), pickBtn = $('#solver-pick'), fileEl = $('#solver-file'), clearBtn = $('#solver-clear');
+    const runAllBtn = $('#solver-run-all'), runDecodeBtn = $('#solver-run-decode'), runDecryptBtn = $('#solver-run-decrypt');
+    const subBtns = { decode: $('#solver-sub-decode'), decrypt: $('#solver-sub-decrypt'), run: $('#solver-sub-run') };
+    const subViews = { decode: $('#solver-view-decode'), decrypt: $('#solver-view-decrypt'), run: $('#solver-view-run') };
+    const subNote = $('#solver-sub-note');
+    const decodeNote = $('#solver-decode-note'), decodeResults = $('#solver-decode-results');
+    const dictEl = $('#solver-dict'), decryptNote = $('#solver-decrypt-note'), decryptResults = $('#solver-decrypt-results');
+    const runMode = $('#solver-run-mode'), runHint = $('#solver-run-hint');
+    const codePane = $('#solver-run-code-pane'), codeEl = $('#solver-code'), codeRun = $('#solver-code-run'), codeNote = $('#solver-code-note');
+    const filePane = $('#solver-run-file-pane'), runFilePick = $('#solver-runfile-pick'), runFileEl = $('#solver-runfile');
+    const runFileCurrent = $('#solver-runfile-current'), runFileRun = $('#solver-runfile-run'), runFileNote = $('#solver-runfile-note');
+    const calcPane = $('#solver-run-calc-pane'), calcExpr = $('#solver-calc-expr'), calcRun = $('#solver-calc-run');
+    const calcNote = $('#solver-calc-note'), calcResults = $('#solver-calc-results');
+    const hashInput = $('#solver-hash-input'), hashRun = $('#solver-hash-run'), hashCurrent = $('#solver-hash-current-file');
+    const hashNote = $('#solver-hash-note'), hashResults = $('#solver-hash-results');
+    const outputEl = $('#solver-output'), outputNote = $('#solver-output-note'), outputActions = $('#solver-output-actions');
+    const outputToInput = $('#solver-output-to-input'), outputCopy = $('#solver-output-copy'), outputRedo = $('#solver-output-redo');
+    const artsEl = $('#solver-output-arts');
+
+    let solverBytes = null, solverName = '', solverFileText = '';
+    let busy = false;
+    let flagMap = new Map();
+    let lastDecode = [], lastDecrypt = [], lastPatterns = [], lastRunArtifacts = [], lastRunOutput = '';
+    let copyStore = [];
+    let runFileSel = null;
+    let runGen = 0;
+    function syncBusyControls() {
+      runAllBtn.disabled = busy;
+      runDecodeBtn.disabled = busy;
+      runDecryptBtn.disabled = busy;
+      codeRun.disabled = busy;
+      runFilePick.disabled = busy;
+      runFileCurrent.disabled = busy;
+      runFileRun.disabled = busy || !runFileSel;
+    }
+
+    function note(el, text, bad) { if (!el) return; el.textContent = text || ''; el.style.color = bad ? 'var(--danger)' : ''; }
+    function setStatus(text, bad) { note(statusEl, text, bad); }
+    function hx(n) { return n == null ? '—' : '0x' + Number(n).toString(16); }
+
+    const CODEC_LABELS = new Map();
+    for (const g of (M.CODEC_OPS || [])) for (const it of (g.items || [])) CODEC_LABELS.set(it.id, it.label || it.id);
+    const EXTRA_CODEC_LABELS = {
+      hex: 'Hex', base64: 'Base64', base32: 'Base32', ascii85: 'Base85', base91: 'Base91', base100: 'Base100',
+      uuencode: 'UUencode', url: 'URL 编码', html: 'HTML 实体', rot13: 'ROT13', rot47: 'ROT47', atbash: 'Atbash',
+      morse: '摩斯', bacon: '培根', 'base36': 'Base36', 'base45': 'Base45', 'base58': 'Base58', 'base62': 'Base62', 'base92': 'Base92'
+    };
+    function codecLabel(id) {
+      const s = String(id || '');
+      return CODEC_LABELS.get(s) || CODEC_LABELS.get(s + '-decode') || EXTRA_CODEC_LABELS[s] || s.replace(/-decode$/, '');
+    }
+    function flagBadges(flags) {
+      return (flags || []).map(f => `<span class="solver-flag-badge">${esc(f)}</span>`).join('');
+    }
+
+    // ---- 输入模型：文件字节 或 文本框（编辑文本框后按文本 UTF-8 处理） ----
+    function getInput() {
+      const text = String(inputEl.value || '');
+      if (solverBytes && solverBytes.length && (text === '' || (solverFileText && text === solverFileText))) {
+        return { text: solverFileText || '', bytes: solverBytes, name: solverName || 'input.bin', mode: 'file' };
+      }
+      return { text, bytes: text ? new TextEncoder().encode(text) : new Uint8Array(0), name: 'input.txt', mode: 'text' };
+    }
+    function hasInput(inp) { return !!(inp && ((inp.text && inp.text.trim()) || (inp.bytes && inp.bytes.length))); }
+    function updateSourceNote() {
+      const inp = getInput();
+      if (inp.mode === 'file') {
+        sourceNote.textContent = solverName + ' · ' + fmtSize(inp.bytes.length) + (solverFileText ? ' · 文本' : ' · 二进制（直接处理字节）');
+      } else if (inp.text) {
+        sourceNote.textContent = '文本输入 · ' + inp.text.length + ' 字符';
+      } else {
+        sourceNote.textContent = '还没有输入：粘贴文本，或从上方载入文件';
+      }
+    }
+
+    // ---- flag 汇总 ----
+    function renderFlags() {
+      const items = Array.from(flagMap.values()).sort((a, b) => (a.generic ? 1 : 0) - (b.generic ? 1 : 0));
+      flagsEl.innerHTML = items.map(f => {
+        const srcs = f.sources.length > 4 ? f.sources.slice(0, 4).join(' · ') + ' …+' + (f.sources.length - 4) : f.sources.join(' · ');
+        return `<div class="solver-flag${f.generic ? ' generic' : ''}"><code>${esc(f.flag)}</code>` +
+          `<span class="src">${esc(srcs)}${f.generic ? ' · 疑似（非侧栏模板）' : ''}</span><span class="spacer"></span>` +
+          `<button class="mini" type="button" data-flag-copy="${esc(f.flag)}">复制</button></div>`;
+      }).join('');
+    }
+    function addFlag(flag, source, generic) {
+      if (!flag) return;
+      const src = String(source || '').slice(0, 200);
+      let e = flagMap.get(flag);
+      if (!e) { e = { flag, generic: !!generic, sources: [] }; flagMap.set(flag, e); }
+      if (src && e.sources.indexOf(src) < 0) e.sources.push(src);
+      renderFlags();
+    }
+    function dropFlagsFrom(source) {
+      let changed = false;
+      for (const [k, v] of Array.from(flagMap.entries())) {
+        const i = v.sources.indexOf(source);
+        if (i < 0) continue;
+        v.sources.splice(i, 1);
+        if (!v.sources.length) flagMap.delete(k);
+        changed = true;
+      }
+      if (changed) renderFlags();
+    }
+    function scanFlagsFrom(text, source) {
+      if (!text) return;
+      for (const h of M.solverFlagFind(text, { generic: genericEl.checked })) addFlag(h.flag, source, h.generic);
+    }
+    function scanVariantFlags(input) {
+      const variants = M.solverTextVariants({ text: input.mode === 'file' ? '' : input.text, bytes: input.bytes });
+      for (const v of variants) scanFlagsFrom(v.text, v.label);
+      if (input.mode === 'file' && state.result && state.bytes === input.bytes) {
+        for (const f of M.flags(state.result)) addFlag(f, '分析台', false);
+      }
+    }
+
+    function clearResults() {
+      flagMap = new Map();
+      lastDecode = []; lastDecrypt = []; lastPatterns = []; lastRunArtifacts = []; lastRunOutput = '';
+      copyStore = [];
+      renderFlags();
+      decodeResults.innerHTML = ''; decryptResults.innerHTML = ''; calcResults.innerHTML = ''; hashResults.innerHTML = '';
+      note(decodeNote, ''); note(decryptNote, ''); note(calcNote, ''); note(hashNote, '');
+      note(codeNote, ''); note(runFileNote, '');
+      outputEl.hidden = true; outputEl.textContent = '';
+      outputActions.hidden = true; note(outputNote, ''); artsEl.innerHTML = '';
+    }
+
+    function loadBytes(bytes, name) {
+      let b;
+      try { b = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes); } catch (e) { setStatus('无效的文件数据', true); return; }
+      if (!b.length) { setStatus('文件为空', true); return; }
+      solverBytes = b; solverName = name || 'input.bin';
+      let text = '';
+      const u = M.utf8(b);
+      if (u != null && M.printableRatio(b) >= 0.85 && b.length <= 131072) text = u;
+      solverFileText = text;
+      inputEl.value = text;
+      inputEl.placeholder = text ? '粘贴要查找 flag / 解码 / 解密的内容……'
+        : (M.printableRatio(b) < 0.85 ? '二进制文件已载入：直接处理原始字节（也可在这里粘贴文本）' : '文件较大（>128KB）：直接处理原始字节（也可在这里粘贴文本）');
+      runGen++;
+      clearResults();
+      updateSourceNote();
+      setStatus('已载入 ' + solverName + '，点「一键求解」或单独运行');
+    }
+    function useCandidate(text, label) {
+      solverBytes = null; solverName = ''; solverFileText = '';
+      inputEl.value = String(text == null ? '' : text);
+      runGen++;
+      clearResults();
+      updateSourceNote();
+      setStatus('已把' + label + '载入输入，可继续求解');
+    }
+
+    // ---- 异步工具：按当前 flag 模板跑并还原 ----
+    function withFlagFormat(fn) {
+      const fmt = M.getFlagFormat();
+      return () => {
+        const prev = M.getFlagFormat();
+        M.setFlagFormat(fmt);
+        try { return fn(); } finally { M.setFlagFormat(prev); }
+      };
+    }
+
+    function renderDecode() {
+      const parts = [];
+      for (const p of lastPatterns) {
+        parts.push(`<div class="re-card"><div class="codecbar"><b>校验循环自动求解</b>` +
+          `<span class="cp-note">表 ${esc(hx(p.tableVa))} · ${p.count} 项${p.usedCount > p.count ? '（用表里第 ' + p.usedCount + ' 项补齐）' : ''} · 变换 ${esc(p.transform)}${p.key ? ' · 密钥 "' + esc(p.key) + '"' : ''}</span>` +
+          `<span class="spacer"></span><button class="mini" type="button" data-flag-copy="${esc(p.flag)}">复制 flag</button></div>` +
+          `<div class="flagbox">${esc(p.flag)}</div>` +
+          (p.notes && p.notes.length ? `<div class="cp-note">${esc(p.notes.join('；'))}</div>` : '') + `</div>`);
+      }
+      for (let i = 0; i < lastDecode.length; i++) {
+        const c = lastDecode[i];
+        parts.push(`<div class="codec-hit" data-solver-dec="${i}"><span class="kind">${esc(c.path && c.path.length ? c.path.map(codecLabel).join(' → ') : codecLabel(c.kind))}</span>` +
+          `<span class="score">${Number(c.score || 0).toFixed(1)}</span>${flagBadges(c.flags)}<pre>${esc(String(c.text || '').slice(0, 400))}</pre></div>`);
+      }
+      decodeResults.innerHTML = parts.join('');
+    }
+    function renderDecrypt() {
+      decryptResults.innerHTML = lastDecrypt.map((c, i) =>
+        `<div class="codec-hit" data-solver-decrypt-hit="${i}"><span class="kind">${esc(c.label || c.kind || '')}</span>${flagBadges(c.flags)}` +
+        `<pre>${esc(String(c.text || '').slice(0, 400))}</pre></div>`).join('');
+    }
+
+    // ---- 口令候选：分析线索 + 用户字典 + 内置弱口令 ----
+    function collectClues() {
+      const out = [];
+      const res = state.result;
+      if (!res) return out;
+      const add = v => {
+        if (typeof v !== 'string') return;
+        const s = v.trim();
+        if (s && s.length <= 64 && /^[ -~]+$/.test(s)) out.push(s);
+      };
+      for (const f of res.findings || []) {
+        const ty = f.type || '';
+        if (ty === 'xp_tag' || ty === 'filename') add(f.actual);
+        else if (ty === 'zip_comment') String(f.preview || '').split(/\r?\n/).forEach(add);
+        else if (ty === 'strings') String(f.preview || '').split(/\r?\n/).slice(0, 40).forEach(add);
+        for (const m of String((f.title || '') + ' ' + (f.detail || '')).matchAll(/[“"']([^“”"'\r\n]{1,48})[”"']/g)) add(m[1]);
+        for (const m of String(f.actual || '').matchAll(/[A-Za-z0-9_!@#$%^&*.\-]{2,48}/g)) add(m[0]);
+      }
+      return out.slice(0, 120);
+    }
+    function buildPasswords() {
+      const words = [];
+      const seen = new Set();
+      const add = w => { if (w && w.length <= 256 && !seen.has(w)) { seen.add(w); words.push(w); } };
+      for (const w of collectClues()) add(w);
+      const parsed = M.parseWordlist(dictEl.value || '', { maxLines: 100000 });
+      for (const w of parsed.words) add(w);
+      for (const w of M.BUILTIN_WEAK_PASSWORDS || []) add(w);
+      return { words: words.slice(0, 1000), total: words.length, truncated: parsed.truncated };
+    }
+
+    // ---- 三个阶段 ----
+    async function stageCheck(input, gen) {
+      lastPatterns = [];
+      if (!input.bytes || !input.bytes.length || input.bytes.length > 16 * 1024 * 1024) return;
+      try {
+        const generic = genericEl.checked;
+        const r = await submitWorker(ensureWorker(), { kind: 'solver-check', bytes: input.bytes, flagFormat: M.getFlagFormat(), generic },
+          withFlagFormat(() => M.solverCheckLoop(input.bytes, { generic })), 30000);
+        if (gen !== runGen) return;
+        if (r && r.ok && r.patterns && r.patterns.length) {
+          lastPatterns = r.patterns;
+          for (const p of r.patterns) scanFlagsFrom(p.text, '校验循环');
+        }
+      } catch (e) { if (gen === runGen) lastPatterns = []; }
+    }
+    async function stageDecode(input, gen) {
+      lastDecode = [];
+      let bytes = null;
+      if (input.mode === 'file' && input.bytes && input.bytes.length) {
+        bytes = input.bytes.length > 8 * 1024 * 1024 ? input.bytes.subarray(0, 8 * 1024 * 1024) : input.bytes;
+      }
+      const payload = { text: input.text || '', bytes };
+      const generic = genericEl.checked;
+      let r = null;
+      try {
+        r = await submitWorker(ensureWorker(), { kind: 'solver-decode', input: payload, flagFormat: M.getFlagFormat(), generic },
+          withFlagFormat(() => M.solverAutoDecode(payload, { limit: 40, generic })), 30000);
+      } catch (e) { r = { ok: false, candidates: [], note: String(e && e.message || e) }; }
+      if (gen !== runGen) return;
+      const list = (r && r.candidates) || [];
+      lastDecode = list;
+      for (const c of list) scanFlagsFrom(c.text, '解码 · ' + codecLabel(c.kind));
+      let msg;
+      if (list.length) {
+        msg = '得到 ' + list.length + ' 条候选' + (r.truncated ? '（长文本：前 4KB + 片段扫描）' : '') + (r.fromBytes ? '（从字节里提取的可读串）' : '');
+      } else msg = (r && r.note) || '没有解出可读候选';
+      note(decodeNote, msg, !list.length);
+      renderDecode();
+    }
+    async function stageDecrypt(input, gen) {
+      lastDecrypt = [];
+      const payload = {
+        text: input.text || '',
+        bytes: input.mode === 'file' && input.bytes && input.bytes.length
+          ? (input.bytes.length > 1024 * 1024 ? input.bytes.subarray(0, 1024 * 1024) : input.bytes)
+          : null
+      };
+      const generic = genericEl.checked;
+      let sync = { candidates: [] };
+      try {
+        sync = await submitWorker(ensureWorker(), { kind: 'solver-decrypt', input: payload, flagFormat: M.getFlagFormat(), generic },
+          withFlagFormat(() => M.solverDecryptSync(payload, { generic })), 30000);
+      } catch (e) { sync = { candidates: [] }; }
+      if (gen !== runGen) return;
+      const pw = buildPasswords();
+      let aesInfo = { salted: false, candidates: [], tried: 0, total: pw.words.length, note: '', error: '' };
+      try {
+        aesInfo = await M.solverAesDecrypt({
+          text: input.text || '',
+          bytes: input.mode === 'file' && input.bytes && input.bytes.length ? input.bytes : null
+        }, pw.words, {
+          maxPasswords: 1000, generic, maxBytes: 4 * 1024 * 1024,
+          isCancelled: () => gen !== runGen,
+          onProgress: (done, total, phase) => { if (gen === runGen) note(decryptNote, 'OpenSSL enc · ' + (phase || '口令') + ' ' + done + '/' + total + '…'); }
+        });
+      } catch (e) { aesInfo = { salted: false, candidates: [], tried: 0, total: pw.words.length, error: String(e && e.message || e) }; }
+      if (gen !== runGen) return;
+      const list = (sync.candidates || []).slice();
+      for (const c of (aesInfo.candidates || [])) list.push(c);
+      lastDecrypt = list;
+      for (const c of list) scanFlagsFrom(c.text, '解密 · ' + (c.label || c.kind || ''));
+      const counts = { xor: 0, classical: 0, aes: 0 };
+      for (const c of list) {
+        if (String(c.kind || '').indexOf('xor') === 0) counts.xor++;
+        else if (c.kind === 'aes-openssl') counts.aes++;
+        else counts.classical++;
+      }
+      let msg = list.length
+        ? '得到 ' + list.length + ' 条候选（XOR ' + counts.xor + ' · 古典 ' + counts.classical + ' · OpenSSL enc ' + counts.aes + '）'
+        : '没有解出可读候选';
+      if (!aesInfo.salted) msg += ' · 未发现 Salted__ 头（原始 AES 请到「加密 / 解密」页手动填密钥）';
+      else {
+        if (aesInfo.tried) msg += ' · OpenSSL enc 试了 ' + aesInfo.tried + '/' + aesInfo.total + ' 个口令';
+        if (aesInfo.note) msg += ' · ' + aesInfo.note;
+        if (aesInfo.error) msg += '（' + aesInfo.error + '）';
+      }
+      if (pw.total > pw.words.length) msg += ' · 口令候选共 ' + pw.total + ' 个，只试前 ' + pw.words.length + ' 个';
+      note(decryptNote, msg, !list.length);
+      renderDecrypt();
+    }
+
+    async function runWork(mode) {
+      if (busy) { setStatus('正在运行其他任务，请稍候…', true); return; }
+      const input = getInput();
+      if (!hasInput(input)) { setStatus('还没有可求解的内容：粘贴文本或载入文件', true); return; }
+      busy = true;
+      syncBusyControls();
+      const gen = ++runGen;
+      clearResults();
+      const t0 = Date.now();
+      try {
+        setStatus(mode === 'all' ? '查找 flag / 自动解码 / 自动解密…' : (mode === 'decode' ? '自动解码…' : '自动解密…'));
+        scanVariantFlags(input);
+        if (mode !== 'decrypt') {
+          await stageCheck(input, gen);
+          if (gen !== runGen) return;
+          setStatus('自动解码中…');
+          await stageDecode(input, gen);
+          if (gen !== runGen) return;
+        }
+        if (mode !== 'decode') {
+          setStatus('自动解密中…');
+          await stageDecrypt(input, gen);
+          if (gen !== runGen) return;
+        }
+        const nf = flagMap.size, nd = lastDecode.length, nv = lastDecrypt.length, np = lastPatterns.length;
+        const ms = Date.now() - t0;
+        let msg = '完成：' + (nf ? '找到 ' + nf + ' 个 flag' : '没找到 flag') + ' · 解码 ' + nd + ' 条 · 解密 ' + nv + ' 条';
+        if (np) msg += ' · 校验循环 ' + np + ' 个';
+        msg += ' · ' + ms + ' ms';
+        setStatus(msg, !nf && !nd && !nv && !np);
+      } catch (e) {
+        if (gen === runGen) setStatus('求解失败：' + (e && e.message || e), true);
+      } finally {
+        busy = false;
+        syncBusyControls();
+      }
+    }
+
+    // ---- 运行计算：JS Worker / Python / 题目文件 / 算式·哈希 ----
+    const USER_JS_WORKER = `
+self.onmessage = async function (e) {
+  var d = e.data || {};
+  if (!d || d.mdzRun !== 1) return;
+  var logs = [], total = 0, cut = false;
+  function fmt(v) {
+    if (typeof v === "string") return v;
+    if (typeof v === "bigint") return v.toString() + "n";
+    if (typeof v === "undefined") return "undefined";
+    if (typeof v === "function") return "[function]";
+    try { var s = JSON.stringify(v, function (k, x) { return typeof x === "bigint" ? x.toString() + "n" : x; }); return s === undefined ? String(v) : s; } catch (_) { return String(v); }
+  }
+  function push(s) { if (cut) return; s = String(s); if (logs.length >= 4000 || total + s.length > 200000) { cut = true; return; } logs.push(s); total += s.length + 1; }
+  function joinArgs(args) { return Array.prototype.map.call(args, fmt).join(" "); }
+  var con = { log: function () { push(joinArgs(arguments)); }, info: function () { push(joinArgs(arguments)); }, warn: function () { push(joinArgs(arguments)); }, error: function () { push(joinArgs(arguments)); } };
+  var print = function () { push(joinArgs(arguments)); };
+  var t0 = Date.now();
+  try {
+    var src = String(d.code || "");
+    if (src.length > 200000) throw new Error("代码太长（>200KB）");
+    var input = String(d.input == null ? "" : d.input);
+    var bytes = d.bytes && d.bytes.length ? d.bytes : new Uint8Array(0);
+    var name = String(d.name || "input");
+    var value;
+    // 含顶层 await / return 的片段走 async 包装（此时取不到完成值，用 print/log 输出）；
+    // 其余走同步 eval：运行期抛 SyntaxError 不会再重跑一遍（避免副作用执行两次）
+    var useAsync = /\\b(?:await|return)\\b/.test(src);
+    if (useAsync) {
+      var AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+      var afn = new AsyncFunction("console", "print", "input", "bytes", "name", "return await (async () => {\\n" + src + "\\n})();");
+      value = await afn(con, print, input, bytes, name);
+    } else {
+      var fn = new Function("console", "print", "input", "bytes", "name", "code", "return eval(code);");
+      value = fn(con, print, input, bytes, name, src);
+    }
+    var rv = (typeof value === "undefined") ? "" : fmt(value);
+    self.postMessage({ mdzOut: 1, ok: true, logs: logs, result: rv, truncated: cut, ms: Date.now() - t0 });
+  } catch (err) {
+    self.postMessage({ mdzOut: 1, ok: false, logs: logs, result: "", error: String(err && (err.stack || err.message) || err), truncated: cut, ms: Date.now() - t0 });
+  }
+};`;
+
+    function runUserJs(code, inputText, bytes, name, timeoutMs) {
+      return new Promise((resolve) => {
+        let w;
+        try {
+          const url = URL.createObjectURL(new Blob([USER_JS_WORKER], { type: 'text/javascript' }));
+          w = new Worker(url);
+        } catch (e) {
+          resolve({ ok: false, logs: [], result: '', error: '无法启动 JS Worker：' + (e && e.message || e) });
+          return;
+        }
+        let settled = false;
+        const finish = (r) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          try { w.terminate(); } catch (_) { /* ignore */ }
+          resolve(r);
+        };
+        const timer = setTimeout(() => finish({ ok: false, logs: [], result: '', error: '运行超时（>' + Math.round(timeoutMs / 1000) + ' 秒），已终止', timedOut: true }), timeoutMs);
+        w.onmessage = (ev) => { const d = ev.data || {}; if (d.mdzOut !== 1) return; finish(d); };
+        w.onerror = (ev) => finish({ ok: false, logs: [], result: '', error: 'JS Worker 错误：' + ((ev && ev.message) || '未知') });
+        const payload = { mdzRun: 1, code: String(code || ''), input: String(inputText == null ? '' : inputText), name: String(name || 'input') };
+        if (bytes && bytes.length && bytes.length <= 4 * 1024 * 1024) payload.bytes = bytes;
+        try { w.postMessage(payload); } catch (e) { finish({ ok: false, logs: [], result: '', error: '发送代码失败：' + (e && e.message || e) }); }
+      });
+    }
+
+    function friendlyRunError(e) {
+      let msg = String(e && e.message || e);
+      if (/未知动作|未知工具/.test(msg)) msg += ' · companion 可能是旧版，重启 companion.py 到 0.10.0';
+      else if (/连不上 companion|请求超时/.test(msg)) msg += ' · 先启动 companion 并在 Web 扫描页 / 分析台连接';
+      return msg;
+    }
+    async function companionExec(action, name, dataBytes, stdinBytes, fields, noteEl) {
+      const c = state.companion;
+      if (!c.token) throw new Error('需要 companion：先启动 companion 并在 Web 扫描页 / 分析台连接（URL + token）');
+      let stdin_b64 = '';
+      if (stdinBytes && stdinBytes.length && stdinBytes.length <= 4 * 1024 * 1024) stdin_b64 = M.b64encode(stdinBytes);
+      const data_b64 = dataBytes && dataBytes.length
+        ? await M.b64encodeAsync(dataBytes, p => note(noteEl, '编码 ' + Math.round(p * 100) + '%…'))
+        : '';
+      if (data_b64 == null) throw new Error('已取消');
+      return M.companionRun(c.url, c.token, Object.assign({ tool: 'builtin', action, name: name || 'input.bin', data_b64, stdin_b64 }, fields ? { fields } : {}));
+    }
+    function clearRunOutput() {
+      lastRunOutput = ''; lastRunArtifacts = [];
+      dropFlagsFrom('运行输出');
+      outputEl.hidden = true; outputEl.textContent = '';
+      outputActions.hidden = true; note(outputNote, ''); artsEl.innerHTML = '';
+    }
+    function showRunOutput(text, meta, artifacts) {
+      dropFlagsFrom('运行输出');
+      lastRunOutput = String(text == null ? '' : text);
+      outputEl.textContent = lastRunOutput || '(无输出)';
+      outputEl.hidden = false;
+      outputActions.hidden = !lastRunOutput;
+      note(outputNote, meta || '');
+      lastRunArtifacts = [];
+      for (const a of (artifacts || [])) {
+        let bytes = null;
+        try { bytes = a.bytes instanceof Uint8Array ? a.bytes : M.b64decode(a.b64 || ''); } catch (e) { bytes = null; }
+        lastRunArtifacts.push({ name: a.name || 'artifact.bin', size: a.size != null ? a.size : (bytes ? bytes.length : 0), bytes });
+      }
+      artsEl.innerHTML = lastRunArtifacts.map((a, i) =>
+        `<div class="webrow"><span class="code c2">ART</span><span class="path">${esc(a.name)} · ${fmtSize(a.size || 0)}</span>` +
+        `<span class="meta"><button class="mini" type="button" data-solver-art-dl="${i}">下载</button> <button class="mini" type="button" data-solver-art-an="${i}">直接分析</button></span></div>`).join('');
+      if (lastRunOutput) scanFlagsFrom(lastRunOutput, '运行输出');
+    }
+
+    const RUN_HINTS = {
+      js: '离线 Worker 中运行；可用 console.log / print，变量 input（当前输入文本）、bytes（当前输入字节）、name',
+      python: '经 companion 在本机 python 执行；print() 输出；cwd 里有输入文件，sys.stdin.read() / sys.stdin.buffer.read() 也是它（输入 ≤4MB 时才经 stdin 传）',
+      file: '把文件交给 companion 在本机执行（.py .js .sh .bat .cmd .exe .ps1）；只用于本地赛题；stdin = 当前求解输入（≤4MB；与运行文件相同则不传）',
+      calc: 'BigInt 精确运算：+ - * / % ** << >> & | ^ ~ ( )；函数 pow / gcd / mod / abs / min / max；^ 是按位异或'
+    };
+    function syncRunMode() {
+      const mode = runMode.value;
+      codePane.hidden = !(mode === 'js' || mode === 'python');
+      filePane.hidden = mode !== 'file';
+      calcPane.hidden = mode !== 'calc';
+      runHint.textContent = RUN_HINTS[mode] || '';
+      codeEl.placeholder = mode === 'python'
+        ? "print('flag{...}')\nimport sys; print(sys.stdin.read())"
+        : "console.log('flag{...}')\n// input = 当前输入文本，bytes = 当前输入字节";
+    }
+
+    function copyRow(k, v) {
+      const text = String(v == null ? '' : v);
+      const shown = text.length > 8192 ? text.slice(0, 8192) + '…（共 ' + text.length + ' 字符）' : text;
+      const idx = copyStore.push(text) - 1;
+      return `<div class="rsa-row"><span class="rsa-key">${esc(k)}</span><code>${esc(shown)}</code>` +
+        `<button class="mini" type="button" data-solver-copy="${idx}">${text.length > 8192 ? '复制完整' : '复制'}</button></div>`;
+    }
+
+    // ---- 事件绑定 ----
+    useCurrentBtn.addEventListener('click', () => {
+      if (!state.bytes) { setStatus('分析台还没有文件', true); return; }
+      loadBytes(state.bytes, (state.result && state.result.name) || (state.file && state.file.name) || 'current.bin');
+    });
+    pickBtn.addEventListener('click', () => fileEl.click());
+    fileEl.addEventListener('change', () => {
+      const f = fileEl.files[0];
+      fileEl.value = '';
+      if (!f) return;
+      if (f.size > 64 * 1024 * 1024) { setStatus('文件太大（>64MB）', true); return; }
+      f.arrayBuffer().then(buf => loadBytes(new Uint8Array(buf), f.name)).catch(e => setStatus('读取失败：' + (e && e.message || e), true));
+    });
+    clearBtn.addEventListener('click', () => {
+      runGen++;
+      solverBytes = null; solverName = ''; solverFileText = '';
+      inputEl.value = '';
+      inputEl.placeholder = '粘贴要查找 flag / 解码 / 解密的内容……（二进制文件用上方「使用当前文件 / 选择文件」直接处理字节）';
+      clearResults();
+      updateSourceNote();
+      setStatus('已清空，等待输入');
+    });
+    inputEl.addEventListener('input', () => {
+      runGen++;
+      clearResults();
+      updateSourceNote();
+      setStatus('输入已更新：点「一键求解」');
+    });
+    inputEl.addEventListener('keydown', (e) => { if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); runAllBtn.click(); } });
+    genericEl.addEventListener('change', () => setStatus('flag 匹配选项已更新，重新求解生效'));
+
+    runAllBtn.addEventListener('click', () => runWork('all'));
+    runDecodeBtn.addEventListener('click', () => { showSub('decode'); runWork('decode'); });
+    runDecryptBtn.addEventListener('click', () => { showSub('decrypt'); runWork('decrypt'); });
+
+    function showSub(k) {
+      for (const key of Object.keys(subViews)) {
+        subViews[key].hidden = key !== k;
+        subBtns[key].setAttribute('aria-pressed', String(key === k));
+      }
+    }
+    subBtns.decode.addEventListener('click', () => showSub('decode'));
+    subBtns.decrypt.addEventListener('click', () => showSub('decrypt'));
+    subBtns.run.addEventListener('click', () => showSub('run'));
+    runMode.addEventListener('change', syncRunMode);
+
+    // 运行 JS / Python 片段
+    codeRun.addEventListener('click', async () => {
+      if (busy) { note(codeNote, '正在运行其他任务，请稍候…', true); return; }
+      const mode = runMode.value;
+      if (mode !== 'js' && mode !== 'python') { note(codeNote, '当前方式不是代码运行', true); return; }
+      const code = codeEl.value;
+      if (!code.trim()) { note(codeNote, '请先填写要运行的代码', true); return; }
+      const input = getInput();
+      const gen = runGen;
+      busy = true; syncBusyControls();
+      try {
+        note(codeNote, '运行中…');
+        if (mode === 'js') {
+          const r = await runUserJs(code, input.text || '', input.bytes, input.name, 5000);
+          if (gen !== runGen) { clearRunOutput(); note(codeNote, '输入已变化，已丢弃旧运行的输出', true); return; }
+          let out = (r.logs || []).join('\n');
+          if (r.result) out += (out ? '\n' : '') + '=> ' + r.result;
+          if (r.error) out += (out ? '\n' : '') + '错误: ' + r.error;
+          if (r.truncated) out += '\n[输出过多，已截断]';
+          showRunOutput(out, 'JS Worker · ' + (r.ms != null ? r.ms : 0) + ' ms' + (r.ok ? '' : ' · 失败'), []);
+          note(codeNote, r.ok ? '运行完成（' + (r.ms != null ? r.ms : 0) + ' ms）' : (r.timedOut ? '运行超时，已终止' : '运行失败'), !r.ok);
+        } else {
+          const inputName = input.mode === 'file' ? input.name : 'input.txt';
+          const res = await companionExec('run.python', inputName, input.bytes, input.bytes, { code }, codeNote);
+          if (gen !== runGen) { clearRunOutput(); note(codeNote, '输入已变化，已丢弃旧运行的输出', true); return; }
+          let out = String(res.stdout || '');
+          if (res.stderr) out += (out ? '\n' : '') + '[stderr]\n' + res.stderr;
+          if (res.truncated && (res.truncated.stdout || res.truncated.stderr)) out += '\n[输出已截断]';
+          const exitCode = res.exit == null ? '?' : res.exit;
+          const meta = 'Python · exit ' + exitCode + (res.duration_ms != null ? ' · ' + res.duration_ms + ' ms' : '') + (res.command ? ' · ' + res.command : '');
+          showRunOutput(out, meta, res.artifacts || []);
+          note(codeNote, (res.exit === 0 ? '运行完成（exit 0' + (res.duration_ms != null ? ' · ' + res.duration_ms + ' ms' : '') + '）' : '退出码 ' + exitCode) +
+            (input.bytes && input.bytes.length > 4 * 1024 * 1024 ? ' · 输入 >4MB，stdin 未传（请用 cwd 里的输入文件）' : ''), res.exit !== 0);
+        }
+      } catch (e) {
+        if (gen !== runGen) { clearRunOutput(); note(codeNote, '输入已变化，已丢弃旧运行', true); return; }
+        note(codeNote, '运行失败：' + friendlyRunError(e), true);
+        clearRunOutput();
+      } finally {
+        busy = false; syncBusyControls();
+      }
+    });
+
+    // 运行题目文件
+    runFilePick.addEventListener('click', () => runFileEl.click());
+    runFileEl.addEventListener('change', () => {
+      const f = runFileEl.files[0];
+      runFileEl.value = '';
+      if (!f) return;
+      if (f.size > M.MAX_COMPANION_UPLOAD) { note(runFileNote, '文件太大（>32MB），companion 上传上限 32MB', true); return; }
+      f.arrayBuffer().then(buf => {
+        runFileSel = { name: f.name, bytes: new Uint8Array(buf) };
+        syncBusyControls();
+        note(runFileNote, '已选择：' + f.name + ' · ' + fmtSize(f.size));
+      }).catch(e => note(runFileNote, '读取失败：' + (e && e.message || e), true));
+    });
+    runFileCurrent.addEventListener('click', () => {
+      if (!state.bytes) { note(runFileNote, '分析台还没有文件', true); return; }
+      runFileSel = { name: (state.result && state.result.name) || (state.file && state.file.name) || 'current.bin', bytes: state.bytes };
+      syncBusyControls();
+      note(runFileNote, '当前分析文件：' + runFileSel.name + ' · ' + fmtSize(runFileSel.bytes.length));
+    });
+    runFileRun.addEventListener('click', async () => {
+      if (busy) { note(runFileNote, '正在运行其他任务，请稍候…', true); return; }
+      const sel = runFileSel;
+      if (!sel || !sel.bytes || !sel.bytes.length) { note(runFileNote, '先选择要运行的文件', true); return; }
+      const input = getInput();
+      const gen = runGen;
+      let stdinBytes = input.bytes;
+      if (stdinBytes && stdinBytes.length && stdinBytes.length === sel.bytes.length &&
+          (stdinBytes === sel.bytes || M.fnv1a(stdinBytes) === M.fnv1a(sel.bytes))) {
+        stdinBytes = null; // 求解输入就是正在运行的同一个文件时不重复灌到 stdin
+      }
+      busy = true; syncBusyControls();
+      try {
+        note(runFileNote, '运行中（本机执行）…');
+        const res = await companionExec('run.file', sel.name, sel.bytes, stdinBytes, null, runFileNote);
+        if (gen !== runGen) { clearRunOutput(); note(runFileNote, '求解输入已变化，已丢弃旧运行的输出', true); return; }
+        let out = String(res.stdout || '');
+        if (res.stderr) out += (out ? '\n' : '') + '[stderr]\n' + res.stderr;
+        if (res.truncated && (res.truncated.stdout || res.truncated.stderr)) out += '\n[输出已截断]';
+        const exitCode = res.exit == null ? '?' : res.exit;
+        const meta = (res.label || '运行题目文件') + ' · exit ' + exitCode + (res.duration_ms != null ? ' · ' + res.duration_ms + ' ms' : '') + (res.command ? ' · ' + res.command : '');
+        showRunOutput(out, meta, res.artifacts || []);
+        note(runFileNote, res.exit === 0 ? '运行完成（exit 0）' : '退出码 ' + exitCode, res.exit !== 0);
+      } catch (e) {
+        if (gen !== runGen) { clearRunOutput(); note(runFileNote, '求解输入已变化，已丢弃旧运行', true); return; }
+        note(runFileNote, '运行失败：' + friendlyRunError(e), true);
+        clearRunOutput();
+      } finally {
+        busy = false; syncBusyControls();
+      }
+    });
+
+    // 算式 / 哈希
+    let calcBusy = false;
+    calcRun.addEventListener('click', async () => {
+      if (calcBusy) return;
+      const expr = calcExpr.value;
+      if (!expr.trim()) { note(calcNote, '请输入表达式', true); return; }
+      calcBusy = true; calcRun.disabled = true;
+      note(calcNote, '计算中…');
+      try {
+        const r = await submitWorker(ensureWorker(), { kind: 'solver-calc', expr }, () => M.solverCalc(expr));
+        const rows = [['十进制', r.dec], ['十六进制', r.hex], ['二进制', r.bin], ['八进制', r.oct]];
+        if (r.ascii) rows.push(['ASCII / UTF-8', r.ascii]);
+        calcResults.innerHTML = rows.map(([k, v]) => copyRow(k, v)).join('') +
+          (r.flags && r.flags.length ? `<div class="rsa-found"><b>命中 flag</b><code>${esc(r.flags.join(' / '))}</code></div>` : '');
+        const genericSet = new Set(r.genericFlags || []);
+        for (const f of (r.flags || [])) addFlag(f, '算式', genericSet.has(f));
+        note(calcNote, 'bits ' + r.bits + (r.ascii ? ' · 可读 ASCII' : ''));
+      } catch (e) {
+        note(calcNote, e.message || String(e), true);
+        calcResults.innerHTML = '';
+      } finally {
+        calcBusy = false; calcRun.disabled = false;
+      }
+    });
+    function renderHashes(h, label) {
+      const rows = [['MD5', h.md5], ['SHA-1', h.sha1], ['SHA-256', h.sha256], ['SHA-512', h.sha512]].filter(x => x[1]);
+      hashResults.innerHTML = rows.map(([k, v]) => copyRow(k, v)).join('');
+      note(hashNote, '已计算 · ' + label);
+    }
+    hashRun.addEventListener('click', async () => {
+      const typed = hashInput.value;
+      let bytes, label;
+      if (typed) { bytes = new TextEncoder().encode(typed); label = '文本 ' + typed.length + ' 字符'; }
+      else {
+        const input = getInput();
+        bytes = input.bytes;
+        label = input.mode === 'file' ? input.name + ' · ' + fmtSize(bytes.length) : '求解输入文本 · ' + fmtSize(bytes.length);
+      }
+      if (!bytes || !bytes.length) { note(hashNote, '没有可哈希的内容：填哈希输入框，或先载入文件', true); return; }
+      try { renderHashes(await M.solverHashes(bytes), label); }
+      catch (e) { note(hashNote, e.message || String(e), true); }
+    });
+    hashCurrent.addEventListener('click', async () => {
+      if (!state.bytes || !state.bytes.length) { note(hashNote, '分析台还没有文件', true); return; }
+      try {
+        renderHashes(await M.solverHashes(state.bytes),
+          ((state.result && state.result.name) || (state.file && state.file.name) || 'current.bin') + ' · ' + fmtSize(state.bytes.length));
+      } catch (e) { note(hashNote, e.message || String(e), true); }
+    });
+
+    // 运行输出 → 输入 / 复制 / 重跑
+    outputToInput.addEventListener('click', () => {
+      if (!lastRunOutput) { note(outputNote, '没有可用的运行输出', true); return; }
+      const txt = lastRunOutput;
+      runGen++;
+      solverBytes = null; solverName = ''; solverFileText = '';
+      inputEl.value = txt;
+      clearResults();
+      updateSourceNote();
+      setStatus('已把运行输出作为新输入，可继续「一键求解」');
+    });
+    outputRedo.addEventListener('click', () => {
+      if (!lastRunOutput) { note(outputNote, '没有可用的运行输出', true); return; }
+      const txt = lastRunOutput;
+      solverBytes = null; solverName = ''; solverFileText = '';
+      inputEl.value = txt;
+      updateSourceNote();
+      runWork('all');
+    });
+    outputCopy.addEventListener('click', async () => {
+      const ok = await copyText(lastRunOutput || '');
+      note(outputNote, ok ? '已复制输出' : '复制失败：浏览器不给剪贴板权限', !ok);
+    });
+
+    // 候选 / 产物 / 复制（事件委托）
+    pane.addEventListener('click', async (e) => {
+      const copyBtn = e.target.closest('[data-solver-copy]');
+      if (copyBtn) {
+        const v = copyStore[Number(copyBtn.dataset.solverCopy)];
+        const ok = v != null && await copyText(v);
+        note(subNote, ok ? '已复制' : '复制失败：浏览器不给剪贴板权限', !ok);
+        return;
+      }
+      const flagBtn = e.target.closest('[data-flag-copy]');
+      if (flagBtn) {
+        const ok = await copyText(flagBtn.dataset.flagCopy || '');
+        note(subNote, ok ? '已复制 flag' : '复制失败：浏览器不给剪贴板权限', !ok);
+        return;
+      }
+      const artDl = e.target.closest('[data-solver-art-dl]');
+      if (artDl) {
+        const a = lastRunArtifacts[Number(artDl.dataset.solverArtDl)];
+        if (a && a.bytes) dl(a.name, a.bytes);
+        else note(subNote, '产物没有可下载的数据', true);
+        return;
+      }
+      const artAn = e.target.closest('[data-solver-art-an]');
+      if (artAn) {
+        const a = lastRunArtifacts[Number(artAn.dataset.solverArtAn)];
+        if (a && a.bytes) { analyzeBytes(a.bytes, a.name); $('#viewtabs [data-view="analysis"]').click(); }
+        return;
+      }
+      const decHit = e.target.closest('[data-solver-dec]');
+      if (decHit) { const c = lastDecode[Number(decHit.dataset.solverDec)]; if (c) useCandidate(c.text, '解码候选'); return; }
+      const decHit2 = e.target.closest('[data-solver-decrypt-hit]');
+      if (decHit2) { const c = lastDecrypt[Number(decHit2.dataset.solverDecryptHit)]; if (c) useCandidate(c.text, '解密候选'); return; }
+    });
+
+    syncRunMode();
+    showSub('decode');
+    syncBusyControls();
+    updateSourceNote();
+    solverApi = {
+      load: (bytes, name) => loadBytes(bytes, name),
+      setText: (text) => useCandidate(text, '文本')
+    };
+    solverOnShow = () => {
+      if (!solverBytes && !String(inputEl.value || '').trim() && state.bytes) {
+        loadBytes(state.bytes, (state.result && state.result.name) || (state.file && state.file.name) || 'current.bin');
+      } else updateSourceNote();
     };
   }
 
@@ -5058,6 +5936,7 @@
     bindWeb();
     bindCrack();
     bindRe();
+    bindSolver();
     bindNodeEditor();
     $('#analyze').addEventListener('click', () => {
       if (!state.busy) runCurrentAnalysis();

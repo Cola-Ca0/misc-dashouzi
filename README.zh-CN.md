@@ -1,4 +1,4 @@
-# misc大手子 v1.6.0
+# misc大手子 v1.7.0
 
 [English](README.md) · **中文**
 
@@ -40,7 +40,7 @@
 
 ## 版本说明页
 
-顶栏最后一个标签「版本说明」是独立页面：上面是当前能力总表（图像 / 压缩与容器 / 音频与流量 / Crypto 求解 / Web 扫描 / 压缩包破解 / 逆向分析 / 通用），
+顶栏最后一个标签「版本说明」是独立页面：上面是当前能力总表（图像 / 压缩与容器 / 音频与流量 / Crypto 求解 / Web 扫描 / 压缩包破解 / 逆向分析 / 求解台 / 通用），
 下面是逐版本更新记录，每版分「新增」与「修复」两栏，当前版本会高亮。内容来自 `src/76-changelog.js`。
 
 ## 文件头被削 / 开头多字节修复
@@ -68,7 +68,7 @@
 | steghide | 仍需外部程序（算法本身没法用 LSB 穷举代替） |
 | bkcrack | 仍需外部程序（ZIP 条目列表已内置；已知明文攻击见手动命令模板） |
 | ARCHPR（字典 / 暴力 / 掩码） | **「压缩包破解」页已内置**：ZIP 传统加密（ZipCrypto）的字典 / 暴力 / 掩码纯浏览器爆破；WinZip AES / RAR / 7z 仍需外部 ARCHPR 或 hashcat |
-| upx | **「逆向分析」页内置** UPX 识别 + 一键脱壳（companion 0.9.0 调本机 `upx.exe -d`）；未装时给手动命令 |
+| upx | **「逆向分析」页内置** UPX 识别 + 魔改自动修复 + 一键脱壳（companion 0.10.0 调本机 `upx.exe -d`）；未装时给手动命令 |
 | dirsearch | 「Web 扫描 → 目录扫描」在 companion 里实现（线程 + 软 404 基准）；「全部字典」直接读本机 dirsearch 的 `db/dicc.txt` |
 | nmap（端口扫描部分） | 「Web 扫描 → 端口扫描」：TCP connect + 服务名 + banner（不做 SYN 扫描 / 指纹） |
 
@@ -173,12 +173,28 @@
 
 **逆向分析（「逆向分析」页）**
 - 结构解析：PE（PE32 / PE32+，含 COFF 符号表长节名）、ELF（32/64、LE/BE；无节表时用 PT_LOAD 合成映射）、Mach-O（thin / fat，LC_MAIN / LC_UNIXTHREAD 入口；LC_SYMTAB 符号）—— 节表/段表、入口点（VA / RVA / 文件偏移）、导入/导出表、每节熵、overlay、字符串（偏移 + VA，含 UTF-16LE）
-- 壳与编译器指纹：UPX（`UPX!` 魔数 / `UPX0`/`UPX1` 节名 / 版本串；有节名无魔数判「疑似魔改」）；ASPack / MPRESS / VMProtect / Themida / Enigma / PECompact 等节名特征；MSVC（Rich header）/ GCC / MinGW / Clang / Go / Rust / .NET(CLR 提示)
+- 壳与编译器指纹：UPX（`UPX!` 魔数 / `UPX0`/`UPX1` 节名 / 版本串；有节名无魔数判「疑似魔改」；改名型魔改也能识别：版本串后的改名魔数如 `5.00\0HZN!` + 同前缀改名节名 `HZN0–HZN2` → 标记「可自动修复」）；ASPack / MPRESS / VMProtect / Themida / Enigma / PECompact 等节名特征；MSVC（Rich header）/ GCC / MinGW / Clang / Go / Rust / .NET(CLR 提示)
 - 反汇编查看器：x86 / x86-64 常用指令子集（mov/lea/ALU/移位/乘除/分支/call/ret/push/pop/movzx/movsx/cmovcc/setcc/SSE 常见 mov·xor·pxor、lock cmpxchg / xadd、endbr64 等）；入口点或任意地址（PE 可填 RVA）起线性反汇编；地址与分支/调用目标可点击跳转；字符串 / 导入(IAT) / 导出符号注释；未知字节显示 `db`
 - 「找引用」：对字符串 VA 或导入 IAT 槽线性扫描可执行节，列出引用指令地址（点击跳转反汇编）；设 20 万条指令 / 1.5s 上限并提示截断
-- UPX 脱壳：识别到 UPX 后显示卡片 + 「UPX 脱壳」按钮 → companion 0.9.0 调本机 `upx.exe -d -o upx-unpacked.bin <file>`（白名单动作 `upx.unpack`）；产物自动载入逆向页并标出原入口点 OEP，同时送往分析台继续分析；失败原样显示 UPX stderr（`NotPackedException` / `CantUnpackException` 魔改中文提示）；未连 companion 时给出手动命令
-- 联动：分析台的 PE / ELF / Mach-O 发现带「逆向分析」按钮；只做静态分析，不运行样本
-- 边界：不做伪代码反编译、ARM/ARM64 反汇编、.NET/APK/DEX 反编译；反汇编是常用指令子集（非全指令集）；引用查找为线性扫描，可能有数据/指令混排误判
+- UPX 脱壳：识别到 UPX 后显示卡片 + 「UPX 脱壳」按钮 → companion 0.10.0 调本机 `upx.exe -d -o upx-unpacked.bin <file>`（白名单动作 `upx.unpack`）；魔改且可修复时按钮变为「修复 UPX 头并脱壳」：先把检测到的改名魔数 / 节名改回 `UPX!` / `UPX0–UPX2`（修复副本验证为可识别标准 UPX 后才发送），再调 `upx -d`；产物自动载入逆向页并标出原入口点 OEP，同时送往分析台继续分析；失败原样显示 UPX stderr（`NotPackedException` / `CantUnpackException` 魔改中文提示）；未连 companion 时给出手动命令
+- 脱壳导出（给 IDA）：工具栏「导出当前文件」可把当前载入的字节原样下载；脱壳成功后按钮变为高亮的「导出脱壳文件（给 IDA）」，点击把解壳产物保存到本机（文件名如 `unpacked-原文件名.exe`，没有扩展名的 PE 自动补 `.exe`），可直接拖进 IDA / Ghidra 分析
+- 静态校验循环自动求解：自动识别「逐字节读输入 → 加减/异或常量或再异或循环密钥 → 与静态表第 i 项比较」的校验循环，反推输入并用 flag 模板校验；结果卡片显示表地址 / 循环项数 / 变换 / 密钥，循环上限少于表长时自动用表里下一项补齐完整 flag（如缺 `}`）；可复制 flag 或一键「去求解台」继续
+- 联动：分析台的 PE / ELF / Mach-O 发现带「逆向分析」按钮；只做静态分析，不运行样本（求解台的「运行计算」才会执行，见下）
+- 边界：不做伪代码反编译、ARM/ARM64 反汇编、.NET/APK/DEX 反编译；反汇编是常用指令子集（非全指令集）；引用查找为线性扫描，可能有数据/指令混排误判；自动校验循环只覆盖经典逐字节查表模式；改名型魔改 UPX 可自动修复，其它魔改只识别提示
+
+**求解台（「求解台」页）**
+- 输入：使用当前分析文件 / 选择文件（≤64MB）/ 直接粘贴文本；二进制文件直接按字节处理；`Ctrl+Enter` 一键求解
+- 一键求解：查找 flag（侧栏 flag 模板 + 可选「额外匹配任意 前缀{...}」）→ 自动解码 → 自动解密；flag 汇总带来源（文本 / 原始字节 / UTF-16LE / 逆序 / 分析台 / 解码 / 解密 / 校验循环 / 运行输出 / 算式），一键复制
+- 自动解码：复用编码爆破（Base16/32/36/45/58/62/64/85/91/92/100、Hex、URL、HTML、Unicode、QP、UU、ROT13/47、Atbash、摩斯、培根、A1Z26、常见换表 Base + 多层链），候选按可读性 + flag 命中排序；点候选可把它载入输入继续求解；二进制输入先从可读串提取（前 8MB，解码文本上限 64KB）
+- 自动解密：XOR 单字节 / 重复密钥（文本、Hex、Base64、原始字节自动当作候选输入）、古典密码（凯撒 / 仿射 / 栅栏 / 维吉尼亚 / 单表替换）、OpenSSL enc `Salted__`（旧版 MD5/1 与新版 PBKDF2-SHA256/10000 · AES-256-CBC；旧版另试 AES-128-CBC；口令候选按 分析线索 → 自定义字典 → 内置弱口令 顺序去重，最多 1000 个，命中 flag 即停）
+- 静态校验循环自动求解：同逆向页；识别到的校验循环在「解码结果」里以卡片展示并进入 flag 汇总
+- 运行计算：
+  - **JS 片段**：离线 Worker 内执行，5 秒超时自动终止；可用 `console.log / print`，变量 `input`（当前输入文本）、`bytes`（当前输入字节，≤4MB）、`name`；`eval` 取最后表达式值，含 `await` / `return` 的片段走 async 回退
+  - **Python 片段**：经 companion 0.10.0 在本机 `python -I -u snippet.py` 执行；`print()` 输出；cwd 里有输入文件（当前输入），`sys.stdin.read()` 也是输入文本
+  - **运行题目文件**：经 companion 0.10.0 在本机执行 `.py / .js / .sh / .bat / .cmd / .exe / .ps1`（按扩展名选解释器；产物可下载 / 直接分析）——**会真实运行，只用于可信的本地赛题**
+  - **算式 / 哈希**：BigInt 精确运算 `+ - * / % ** << >> & | ^ ~ ( )`，函数 `pow(a,b[,m])`、`gcd`、`mod`、`abs`、`min`、`max`，`pow(a,-1,m)` 模逆；输出 10/16/2/8 进制与可读 ASCII（可直接把 hex 算成 flag）；哈希 MD5 / SHA-1 / SHA-256 / SHA-512
+- 运行输出自动搜 flag，可「输出作为新输入」或「对输出重新一键求解」；companion 产物可下载 / 直接分析
+- 边界：JS 片段在 Worker 内执行（不能访问 DOM），不是网络沙箱；Python / 题目文件运行会真实执行本机代码（companion 仍只回环 + token）；解码 / 解密是启发式尝试，可能给出多个候选；原始 AES-GCM/CBC/CTR 仍需到「加密 / 解密」页手动填密钥；自动校验循环只覆盖经典逐字节查表模式
 
 **Web 扫描（走本机 companion）**
 - 新顶层「Web 扫描」页，两个子页：目录扫描（dirsearch 式）与端口扫描；任务跑在 companion 里，页面轮询进度、随时可停
@@ -194,7 +210,8 @@
 - **Web 扫描要联网**：只有「Web 扫描」页会主动发包，而且必须启动 companion；网页本体仍是零网络。只对已授权的目标（CTF / 本地靶场）使用。
 - **不支持**：JPEG DCT 隐写（steghide/outguess/F5）、ZIP 传统加密以外的口令爆破（WinZip AES / RAR / 7z；ZIP ZipCrypto 的字典 / 暴力 / 掩码已内置）、WebP 像素解码（TIFF 基线像素已支持）、GIF 帧按处置/透明规则合成（逐帧解码已支持）、超大文件（默认像素上限 6M，可调到 20M）。
 - **压缩包破解**：密码校验只支持 ZipCrypto（method 0/8/14）；伪加密、AES、RAR、7z 见「压缩包破解」章节。ZipCrypto 速度以实测为准（界面按实时速率显示 ETA）；字典大文件由 companion 按行截取，不会整文件读入 140MB 的 `dict.txt`。
-- **逆向分析**：只做静态结构解析 + x86/x64 常用指令子集反汇编 + 引用查找；不反编译伪代码、不做 ARM/ARM64、.NET/APK；反汇编遇到未支持指令显示 `db 0x..`。UPX 一键脱壳需 companion 0.9.0+ 与本机 `upx.exe`（自动找 PATH / `MDZ_UPX` / companion 同目录 / 同级 `upx` / 本机 `tools/RE/upx-*/upx.exe`）；魔改 UPX 只识别提示，标准 `upx -d` 会失败。
+- **逆向分析**：只做静态结构解析 + x86/x64 常用指令子集反汇编 + 引用查找；不反编译伪代码、不做 ARM/ARM64、.NET/APK；反汇编遇到未支持指令显示 `db 0x..`。UPX 一键脱壳需 companion 0.10.0+ 与本机 `upx.exe`（自动找 PATH / `MDZ_UPX` / companion 同目录 / 同级 `upx` / 本机 `tools/RE/upx-*/upx.exe`）；改名型魔改 UPX（如 `HZN!` / `HZN0–HZN2`）可自动修复后脱壳，其它魔改只识别提示，标准 `upx -d` 会失败。
+- **求解台**：flag 查找默认走侧栏模板，勾选「额外匹配任意 前缀{...}」会额外标出疑似（虚线框）；通用匹配要求正文为字母数字/下划线/连字符（≥4 字节）并带词边界。JS 片段不是网络/安全沙箱；Python 与题目文件运行会真实执行——只运行可信的本地赛题。OpenSSL enc 自动解密覆盖旧版 MD5/1 与新版 PBKDF2-SHA256/10000 AES-256-CBC（旧版另试 128），其它参数请到「加密 / 解密」页手动填。
 - 双图对比要求两张图尺寸完全一致；不一致只给提示，不自动裁剪。对比按 8-bit 通道计算，16-bit 图只看低字节。
 - 宽或高为 0 的图会被拒绝解码/跳过渲染，不会拖垮整批分析。
 - companion 是可选组件：不启动时 HTML 不会发起任何网络请求；启动后页面只会连接本机回环地址，token 必填。
@@ -240,14 +257,16 @@ python companion.py --fake-tools        # 没装外部工具时用假实现验�
 
 **压缩包破解**的本机 ARCHPR 字典也用同一个 companion（0.8.0）：`/api/wordlists` 列出 `ARCHPR/` 下白名单里的字典文件，`/api/wordlist?name=<id>&limit=<n>` 流式按行读取（默认 600000 行、上限 1,000,000）。字典目录默认找 `companion.py` 同级的 `../ARCHPR`，可用环境变量 `MDZ_ARCHPR_DIR` 指定；字典内容运行时读取、不落盘、不复制进仓库。未连 companion 时仍可粘贴 / 上传字典文件。
 
-**逆向分析的 UPX 脱壳**（companion 0.9.0）：新增工具 `upx` 与动作 `upx.unpack`（`upx -d -o upx-unpacked.bin <file>`，产物经临时目录回传）。`upx.exe` 查找顺序：`MDZ_UPX` 环境变量 → PATH → companion 同目录 / 同级 `upx/` / 上一级 → 本机 `tools/RE/upx-*/upx.exe`（含 `UPX脱壳工具` 子目录）。网页端「逆向分析」页的 UPX 卡片一键调用；外部工具面板里也能手动运行该动作。
+**逆向分析的 UPX 脱壳**（companion 0.9.0+，当前 0.10.0）：工具 `upx` 与动作 `upx.unpack`（`upx -d -o upx-unpacked.bin <file>`，产物经临时目录回传）。`upx.exe` 查找顺序：`MDZ_UPX` 环境变量 → PATH → companion 同目录 / 同级 `upx/` / 上一级 → 本机 `tools/RE/upx-*/upx.exe`（含 `UPX脱壳工具` 子目录）。网页端「逆向分析」页的 UPX 卡片一键调用（魔改可修复时先自动改回 `UPX!` / `UPX0–2`）；外部工具面板里也能手动运行该动作。
+
+**求解台的运行计算**（companion 0.10.0）：新增两个 internal 动作（不在「外部工具」面板列出，只由求解台按钮调用）——`run.python`（`fields.code` 为代码，上传的 data 作为 cwd 输入文件，`stdin_b64` 进 stdin，`sys.executable -I -u snippet.py`）与 `run.file`（按扩展名用 python / node / sh / cmd / PowerShell 运行上传文件本身）。输出上限 4MB、stderr 1MB，单次超时按 companion 设置（默认 60s，超时杀进程树并清理临时目录），运行中新建的文件作为产物回传。**这两个动作会真实执行本机代码 / 文件**——companion 仍只监听回环并校验 token，请只对可信的本地赛题使用。
 
 安全边界：
 
 - 只允许监听回环地址；传 `0.0.0.0` 会拒绝启动。
 - 每次请求校验 `X-MDZ-Token`；token 至少 8 字符，默认随机生成。不要复用公开示例 token。
 - CORS 只回显 `file://`（Origin `null`）或本机 `localhost/127.0.0.1` 页面；其他网站无法在浏览器里驱动工具。
-- 只执行预定义动作，文件名先净化，参数用列表传递，不走 shell。
+- 只执行预定义动作，文件名先净化，参数用列表传递，不走 shell（`run.file` 的 `.bat/.cmd` 走 `cmd.exe /c`）。`run.python` / `run.file` 是有意提供的本机代码执行入口，只由求解台调用。
 - 文件写入临时目录，工具结束即清理；单次上传 32MB、工具超时 60s、输出/产物有上限。
 - 口令不会回显在命令展示里（显示为 `<PASSWORD>`）。
 
@@ -261,6 +280,7 @@ python companion.py --fake-tools        # 没装外部工具时用假实现验�
 | steghide | 查看信息、带口令提取 |
 | bkcrack | 列出 ZIP 条目（已知明文攻击用面板里的手动命令模板） |
 | zbarimg | 二维码/条码（工具内已内置，仅作备用） |
+| upx | 脱壳（`upx.unpack`，逆向页一键；魔改可修复时自动修复头） |
 
 ## 开发
 
@@ -271,7 +291,7 @@ python build.py
 # 发布版：不内联壁纸（仓库里的成品就是这个）
 python build.py --no-bg
 
-# 回归测试（单元向量 + 145 个 fixture + 真实样本 + fuzz + 修复 + 音频/pcap/条码 + 对比/报告/递归树 + ZIP 口令破解 + 逆向分析）
+# 回归测试（单元向量 + 148 个 fixture + 真实样本 + fuzz + 修复 + 音频/pcap/条码 + 对比/报告/递归树 + ZIP 口令破解 + 逆向分析 + 求解台）
 node tests/run.js
 
 # 浏览器自检（file://）
@@ -280,7 +300,7 @@ msedge --headless=new --dump-dom "file:///.../misc-dashouzi.html?selftest=1"
 # 浏览器冒烟（需要 Edge；验证自检、上传、位平面缩放、批量、双图对比、零尺寸、50 文件上限、Worker）
 node tests/cdp-smoke.js
 
-# 外部工具桥 + Web 扫描 + 本机 ARCHPR 字典：单元 / HTTP / 真实 exiftool 测试
+# 外部工具桥 + Web 扫描 + 本机 ARCHPR 字典 + 运行 Python/文件：单元 / HTTP / 真实 exiftool 测试
 python -m unittest tests.test_companion -v
 ```
 
@@ -308,7 +328,8 @@ src/52-carrier.js   字体 / SQLite 行 / Git / Java class / ELF / PE / LNK / OL
 src/53-pdf.js       PDF 结构审计
 src/55-archives.js  TAR / RAR / 7Z / bzip2 / ISO / MP4
 src/56-zipcrack.js  ZipCrypto 口令破解：候选空间（字典/暴力/掩码）、校验与确认、伪加密修复
-src/57-re.js       逆向分析：PE/ELF/Mach-O 解析、UPX 识别、x86/x64 反汇编与引用查找
+src/57-re.js       逆向分析：PE/ELF/Mach-O 解析、UPX 识别（含魔改检测/修复）、x86/x64 反汇编与引用查找
+src/58-solver.js   求解台：flag 搜索、自动解码/解密（XOR·古典·OpenSSL enc）、算式/哈希、校验循环反推
 src/60-scan.js      位平面/LSB 扫描与打分、渲染
 src/62-audio.js     WAV/MP3/FLAC 审计、音频 LSB、Morse、DTMF、FFT 频谱
 src/64-pcap.js      pcap/pcapng、TCP 重组、DNS/HTTP/USB/ICMP
@@ -333,7 +354,8 @@ companion.py        可选的本地工具桥（stdlib，仅回环；外部工具
 
 - JPEG DCT 隐写、steghide 口令爆破、ZIP 传统加密以外的口令爆破（WinZip AES / RAR / 7z）、WebP 像素解码、GIF 帧合成规则仍不做（TIFF 基线像素已支持）；GIF/APNG 只到逐帧解码。
 - 压缩包破解仅覆盖 ZIP ZipCrypto；非 ASCII 口令按 UTF-8 编码；压缩方法限 0 / 8 / 14。
-- 逆向分析：反汇编为 x86 / x86-64 常用指令子集（非全指令集），未知字节显示 `db`；不做反编译 / ARM / .NET / APK 反编译；引用查找为线性扫描可能误判；UPX 脱壳需 companion 0.9.0 + 本机 upx.exe，魔改 UPX 仅识别提示。
+- 逆向分析：反汇编为 x86 / x86-64 常用指令子集（非全指令集），未知字节显示 `db`；不做反编译 / ARM / .NET / APK 反编译；引用查找为线性扫描可能误判；UPX 脱壳需 companion 0.10.0 + 本机 upx.exe；改名型魔改 UPX 可自动修复，其它魔改仅识别提示；自动校验循环只覆盖经典逐字节查表模式。
+- 求解台：自动解码 / 解密是启发式候选（不是穷尽证明）；XOR 单字节需要可打印或 flag 命中才保留，重复密钥输入上限 64KB；OpenSSL enc 仅覆盖旧版 MD5/1 与新版 PBKDF2-SHA256/10000（AES-256-CBC；旧版另试 128）；原始 AES-GCM/CBC/CTR 仍需手动。JS 片段 5 秒超时、输出上限 200KB，Worker 内无 DOM；Python / 题目文件运行需 companion 0.10.0 且会真实执行，输出 4MB / 超时 60s。
 - 双图对比要求同尺寸；不同尺寸只提示，不自动裁剪。
 - 批量最多 50 个文件，全部结果驻留内存。
 - 16-bit PNG 的 LSB 扫描按低字节/高字节拆成两个通道，报告里会显示 `R` / `Rhi`。
@@ -344,6 +366,8 @@ companion.py        可选的本地工具桥（stdlib，仅回环；外部工具
 - Crypto：RSA 不做 Coppersmith/LLL、加密 PEM、DSA/ECC；PRNG 恢复（LCG/MT19937）与哈希长度扩展未做。分解类攻击受迭代上限约束（rho ≤ 200000 步、p−1 B = 10000、Fermat ≤ 100000 步），超出会在尝试里明确标失败。
 
 ## 版本
+
+v1.7.0（2026-12-25）— 求解台 + 静态自动化：新顶层「求解台」页（一键求解：flag 查找（模板 + 任意 前缀{...}、字节/UTF-16LE/逆序）+ 自动解码 + 自动解密（XOR 单字节/重复密钥、凯撒/仿射/栅栏/维吉尼亚/单表替换、OpenSSL enc Salted__ 旧版 MD5 与 PBKDF2-SHA256/10000））；运行计算（JS Worker 片段、companion 0.10.0 本机 Python 片段与题目文件运行、BigInt 算式/模幂/模逆与 MD5/SHA 哈希）；静态校验循环自动求解 + 逆向页魔改 UPX（HZN 等改名魔数/节名）自动修复并脱壳；脱壳产物一键导出给 IDA；companion 0.10.0 新增 internal 动作 run.python / run.file。Node 回归 767 项（148 fixture），companion 单测 42 项，浏览器自检 189 项，Edge CDP 冒烟（含求解台全流程 / 魔改 UPX 修复 / 真校验循环 / 脱壳导出）通过；真链路 E2E（真 companion + 本机 upx 5.0.0 + 学校静态作业，含真浏览器下载校验）通过。
 
 v1.6.0（2026-12-25）— 逆向分析：新顶层「逆向分析」页（PE / ELF / Mach-O 结构解析 + 导入导出 + 熵/overlay/字符串 + 壳与编译器指纹；x86/x86-64 常用指令子集反汇编 + 字符串/导入引用查找）；UPX 识别 + 一键脱壳（companion 0.9.0 调本机 upx.exe -d，产物自动回载与送分析台、标出 OEP；失败显示 UPX 报错与魔改提示）；分析台 PE/ELF/Mach-O 发现带「逆向分析」入口。Node 回归 705 项（145 fixture），companion 单测 38 项，浏览器自检 181 项，Edge CDP 冒烟（含「在分析台进入逆向分析」全流程与桩 UPX 脱壳）通过；真链路 E2E（真 companion + 本机 upx 5.0.0）通过。
 

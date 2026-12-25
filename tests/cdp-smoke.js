@@ -1221,6 +1221,19 @@ function zeroBmp() {
     const rePeB64 = fs.readFileSync(path.join(ROOT, 'tests', 'fixtures', 're_pe.exe')).toString('base64');
     const rePeFile = path.join(ROOT, 'tests', 'fixtures', 're_pe.exe');
     const reUpxFile = path.join(ROOT, 'tests', 'fixtures', 're_pe_upx.exe');
+    const capDl = async (clickCode) => ev(`(async () => {
+      let blob = null, name = '';
+      const origCreate = URL.createObjectURL, origClick = HTMLAnchorElement.prototype.click;
+      URL.createObjectURL = function (b) { blob = b; return origCreate.call(URL, b); };
+      HTMLAnchorElement.prototype.click = function () { name = this.download; };
+      try {
+        ${clickCode}
+        if (!blob) return { name, b64: '', note: document.querySelector('#re-export-note').textContent };
+        const u = new Uint8Array(await blob.arrayBuffer());
+        let s = ''; for (let i = 0; i < u.length; i++) s += String.fromCharCode(u[i]);
+        return { name, b64: btoa(s), note: document.querySelector('#re-export-note').textContent };
+      } finally { URL.createObjectURL = origCreate; HTMLAnchorElement.prototype.click = origClick; }
+    })()`);
     await ev(`document.querySelector('#status').textContent = ''`);
     await send('DOM.setFileInputFiles', { files: [rePeFile], nodeId }, S);
     if (!await waitFor(`document.querySelector('#fileinfo').textContent.includes('re_pe.exe') && document.querySelector('#status').textContent.startsWith('完成：') && document.querySelector('#result').textContent.includes('PE · 2 个节')`)) {
@@ -1245,6 +1258,15 @@ function zeroBmp() {
       throw new Error('逆向概览异常：' + JSON.stringify(reOverview));
     }
     extra.reOverview = { rows: reOverview.rows, upxHidden: reOverview.upxHidden };
+    // 导出当前文件（脱壳前）：按钮可用，下载字节与输入一致
+    const exportInit = await ev(`({ label: document.querySelector('#re-export').textContent, disabled: document.querySelector('#re-export').disabled })`);
+    if (exportInit.disabled || exportInit.label !== '导出当前文件') {
+      throw new Error('RE 导出按钮初始状态异常：' + JSON.stringify(exportInit));
+    }
+    const reExportNormal = await capDl(`document.querySelector('#re-export').click();`);
+    if (reExportNormal.name !== 're_pe.exe' || reExportNormal.b64 !== rePeB64 || !reExportNormal.note.includes('已导出 re_pe.exe') || !reExportNormal.note.includes('IDA')) {
+      throw new Error('RE 导出当前文件异常：' + JSON.stringify({ name: reExportNormal.name, len: reExportNormal.b64.length, note: reExportNormal.note }));
+    }
     // 字符串 → 找引用 → 反汇编
     await ev(`(() => {
       document.querySelector('#re-sub-strings').click();
@@ -1323,6 +1345,19 @@ function zeroBmp() {
       throw new Error('RE 脱壳产物未送分析台：' + await ev(`document.querySelector('#fileinfo').textContent + ' / ' + document.querySelector('#status').textContent`));
     }
     extra.reUpxUnpack = { calls: reUpxDone.calls, note: reUpxDone.note };
+    // 脱壳导出：按钮变为「导出脱壳文件（给 IDA）」且高亮，下载的正是解壳产物
+    const exportUnpacked = await ev(`({ label: document.querySelector('#re-export').textContent, disabled: document.querySelector('#re-export').disabled, cls: document.querySelector('#re-export').className, action: document.querySelector('#re-action-note').textContent })`);
+    if (exportUnpacked.disabled || !exportUnpacked.label.includes('导出脱壳文件') || !exportUnpacked.label.includes('IDA') ||
+        !exportUnpacked.cls.split(/\s+/).includes('primary') || !exportUnpacked.action.includes('导出脱壳文件')) {
+      throw new Error('RE 脱壳导出按钮状态异常：' + JSON.stringify(exportUnpacked));
+    }
+    const reExportUnpacked = await capDl(`document.querySelector('#re-export').click();`);
+    const expActionAfter = await ev(`document.querySelector('#re-action-note').textContent`);
+    if (reExportUnpacked.name !== 'unpacked-re_pe_upx.exe' || reExportUnpacked.b64 !== rePeB64 ||
+        !reExportUnpacked.note.includes('已导出 unpacked-re_pe_upx.exe') || !reExportUnpacked.note.includes('IDA') || !expActionAfter.includes('脱壳成功')) {
+      throw new Error('RE 脱壳导出异常：' + JSON.stringify({ name: reExportUnpacked.name, len: reExportUnpacked.b64.length, note: reExportUnpacked.note, action: expActionAfter }));
+    }
+    extra.reExport = { normal: reExportNormal.name, unpacked: reExportUnpacked.name, note: reExportUnpacked.note };
     // UPX 失败路径：CantUnpackException 中文提示
     await ev(`document.querySelector('#viewtabs [data-view="analysis"]').click()`);
     await ev(`document.querySelector('#status').textContent = ''`);
@@ -1343,6 +1378,254 @@ function zeroBmp() {
     }
     extra.reUpxFail = await ev(`document.querySelector('#re-upx-note').textContent`);
     await ev(`window.MDZ.companionRun = window.__origCompanionRun; document.querySelector('#viewtabs [data-view="analysis"]').click()`);
+
+    // ---- 求解台：一键求解 / 自动解码 / 自动解密 / 运行计算 / 自动校验循环 / 魔改 UPX 修复 ----
+    {
+      const solverAesFile = path.join(ROOT, 'tests', 'fixtures', 'solver_aes.bin');
+      const solverCheckFile = path.join(ROOT, 'tests', 'fixtures', 'solver_check.exe');
+      const reHznFile = path.join(ROOT, 'tests', 'fixtures', 're_pe_hzn.exe');
+      const xorHex = Buffer.from('flag{xor_cdp_ok}', 'utf8').map(b => b ^ 0x5a).toString('hex');
+      const caesarCt = 'flag{caesar_cdp_ok}'.replace(/[a-z]/g, c => String.fromCharCode((c.charCodeAt(0) - 97 + 3) % 26 + 97));
+      const setSolverText = (text) => ev(`(() => { const el = document.querySelector('#solver-input'); el.value = ${JSON.stringify(text)}; el.dispatchEvent(new Event('input')); })()`);
+      await ev(`document.querySelector('#viewtabs [data-view="solver"]').click()`);
+      if (!await waitFor(`getComputedStyle(document.querySelector('#pane-solver')).display !== 'none'`)) throw new Error('求解台未显示');
+
+      // 1) 一键求解：base64 里藏的 flag → flag 汇总 + 解码候选
+      await setSolverText('look: ' + Buffer.from('flag{solver_cdp}').toString('base64') + ' end');
+      await ev(`document.querySelector('#solver-run-all').click()`);
+      if (!await waitFor(`document.querySelector('#solver-status').textContent.startsWith('完成：') && document.querySelector('#solver-flags').textContent.includes('flag{solver_cdp}') && document.querySelector('#solver-decode-results').textContent.includes('flag{solver_cdp}')`, 20000)) {
+        throw new Error('求解台一键求解失败：' + await ev(`document.querySelector('#solver-status').textContent + ' / ' + document.querySelector('#solver-flags').textContent + ' / ' + document.querySelector('#solver-decode-note').textContent + ' / ' + document.querySelector('#solver-decode-results').textContent.slice(0, 160)`));
+      }
+      const solverDecode = await ev(`({
+        flags: document.querySelector('#solver-flags').textContent,
+        note: document.querySelector('#solver-decode-note').textContent,
+        hits: document.querySelectorAll('#solver-decode-results [data-solver-dec]').length,
+        status: document.querySelector('#solver-status').textContent
+      })`);
+      if (solverDecode.hits < 1 || !solverDecode.flags.includes('解码') || !solverDecode.note.includes('候选')) {
+        throw new Error('求解台解码结果异常：' + JSON.stringify(solverDecode));
+      }
+
+      // 1b) 通用前缀开关：关闭时不把 XYZ{...} 当 flag，打开后能命中
+      const genericB64 = Buffer.from('XYZ{generic_cdp}').toString('base64');
+      await ev(`(() => { const g = document.querySelector('#solver-generic-flag'); g.checked = false; g.dispatchEvent(new Event('change')); })()`);
+      await setSolverText('data: ' + genericB64);
+      await ev(`document.querySelector('#solver-run-all').click()`);
+      if (!await waitFor(`document.querySelector('#solver-status').textContent.startsWith('完成：')`, 20000)) throw new Error('generic 关闭求解未完成');
+      const genericOff = await ev(`({ status: document.querySelector('#solver-status').textContent, flags: document.querySelector('#solver-flags').textContent, dec: document.querySelector('#solver-decode-results').textContent })`);
+      if (genericOff.flags.includes('XYZ{generic_cdp}') || !genericOff.dec.includes('XYZ{generic_cdp}') || !genericOff.status.includes('没找到 flag')) {
+        throw new Error('generic 关闭时仍把疑似前缀当 flag：' + JSON.stringify(genericOff));
+      }
+      await ev(`(() => { const g = document.querySelector('#solver-generic-flag'); g.checked = true; g.dispatchEvent(new Event('change')); document.querySelector('#solver-run-all').click(); })()`);
+      if (!await waitFor(`document.querySelector('#solver-status').textContent.startsWith('完成：') && document.querySelector('#solver-flags').textContent.includes('XYZ{generic_cdp}')`, 20000)) {
+        throw new Error('generic 打开时未命中通用前缀：' + await ev(`document.querySelector('#solver-status').textContent + ' / ' + document.querySelector('#solver-flags').textContent`));
+      }
+      extra.solverGeneric = { offStatus: genericOff.status, onFlags: await ev(`document.querySelector('#solver-flags').textContent.slice(0, 80)`) };
+
+      // 2) 自动解密：单字节 XOR（Hex 输入）
+      await setSolverText(xorHex);
+      await ev(`document.querySelector('#solver-run-decrypt').click()`);
+      if (!await waitFor(`document.querySelector('#solver-status').textContent.startsWith('完成：') && document.querySelector('#solver-flags').textContent.includes('flag{xor_cdp_ok}') && document.querySelector('#solver-decrypt-results').textContent.includes('flag{xor_cdp_ok}')`, 20000)) {
+        throw new Error('求解台 XOR 自动解密失败：' + await ev(`document.querySelector('#solver-status').textContent + ' / ' + document.querySelector('#solver-decrypt-note').textContent + ' / ' + document.querySelector('#solver-decrypt-results').textContent.slice(0, 200)`));
+      }
+      const solverXor = await ev(`({ note: document.querySelector('#solver-decrypt-note').textContent, hits: document.querySelectorAll('#solver-decrypt-results [data-solver-decrypt-hit]').length, decryptShown: !document.querySelector('#solver-view-decrypt').hidden })`);
+      if (!solverXor.note.includes('XOR ') || solverXor.hits < 1 || !solverXor.decryptShown) {
+        throw new Error('求解台 XOR 结果异常：' + JSON.stringify(solverXor));
+      }
+
+      // 3) 自动解密：凯撒
+      await setSolverText(caesarCt);
+      await ev(`document.querySelector('#solver-run-decrypt').click()`);
+      if (!await waitFor(`document.querySelector('#solver-status').textContent.startsWith('完成：') && document.querySelector('#solver-flags').textContent.includes('flag{caesar_cdp_ok}')`, 20000)) {
+        throw new Error('求解台凯撒自动解密失败：' + await ev(`document.querySelector('#solver-status').textContent + ' / ' + document.querySelector('#solver-decrypt-note').textContent`));
+      }
+      const solverCaesar = await ev(`({ note: document.querySelector('#solver-decrypt-note').textContent, flags: document.querySelector('#solver-flags').textContent })`);
+      if (!solverCaesar.note.includes('古典 ') || !solverCaesar.flags.includes('凯撒')) {
+        throw new Error('求解台凯撒结果异常：' + JSON.stringify(solverCaesar));
+      }
+
+      // 4) 自动解密：OpenSSL enc（Salted__ fixture，内置弱口令 123456）
+      const solverFileNode = await send('DOM.querySelector', { nodeId: root.nodeId, selector: '#solver-file' }, S);
+      await send('DOM.setFileInputFiles', { files: [solverAesFile], nodeId: solverFileNode.nodeId }, S);
+      if (!await waitFor(`document.querySelector('#solver-source-note').textContent.includes('solver_aes.bin') && document.querySelector('#solver-source-note').textContent.includes('二进制')`)) {
+        throw new Error('求解台载入 AES fixture 失败：' + await ev(`document.querySelector('#solver-source-note').textContent`));
+      }
+      await ev(`document.querySelector('#solver-run-all').click()`);
+      if (!await waitFor(`document.querySelector('#solver-status').textContent.startsWith('完成：') && document.querySelector('#solver-flags').textContent.includes('flag{aes_openssl_cdp}') && document.querySelector('#solver-decrypt-results').textContent.includes('OpenSSL enc')`, 30000)) {
+        throw new Error('求解台 OpenSSL enc 自动解密失败：' + await ev(`document.querySelector('#solver-status').textContent + ' / ' + document.querySelector('#solver-decrypt-note').textContent + ' / ' + document.querySelector('#solver-flags').textContent`));
+      }
+      extra.solverAes = await ev(`({ note: document.querySelector('#solver-decrypt-note').textContent, flags: document.querySelector('#solver-flags').textContent })`);
+
+      // 5) 静态校验循环自动求 flag（solver_check.exe fixture）
+      await send('DOM.setFileInputFiles', { files: [solverCheckFile], nodeId: solverFileNode.nodeId }, S);
+      if (!await waitFor(`document.querySelector('#solver-source-note').textContent.includes('solver_check.exe') && document.querySelector('#solver-source-note').textContent.includes('二进制')`)) {
+        throw new Error('求解台载入校验 fixture 失败');
+      }
+      await ev(`document.querySelector('#solver-run-all').click()`);
+      if (!await waitFor(`document.querySelector('#solver-status').textContent.startsWith('完成：') && document.querySelector('#solver-flags').textContent.includes('flag{auto_loop_ok}') && document.querySelector('#solver-decode-results').textContent.includes('校验循环自动求解')`, 20000)) {
+        throw new Error('求解台校验循环自动求解失败：' + await ev(`document.querySelector('#solver-status').textContent + ' / ' + document.querySelector('#solver-decode-note').textContent + ' / ' + document.querySelector('#solver-flags').textContent`));
+      }
+      const solverLoop = await ev(`({
+        card: document.querySelector('#solver-decode-results .re-card') ? document.querySelector('#solver-decode-results .re-card').textContent : '',
+        flags: document.querySelector('#solver-flags').textContent,
+        status: document.querySelector('#solver-status').textContent
+      })`);
+      if (!solverLoop.card.includes('0x140002140') || !solverLoop.card.includes('x + 0x15') || !solverLoop.status.includes('校验循环 1') || !solverLoop.flags.includes('校验循环')) {
+        throw new Error('求解台校验循环展示异常：' + JSON.stringify(solverLoop));
+      }
+      extra.solverDecode = solverDecode;
+      extra.solverXor = solverXor;
+      extra.solverCaesar = solverCaesar;
+      extra.solverLoop = { status: solverLoop.status, card: solverLoop.card.slice(0, 120) };
+
+      // 6) 逆向页：魔改 UPX（HZN）检测 → 自动修复 → 桩 companion 脱壳
+      await ev(`document.querySelector('#viewtabs [data-view="analysis"]').click(); document.querySelector('#status').textContent = ''`);
+      await send('DOM.setFileInputFiles', { files: [reHznFile], nodeId }, S);
+      if (!await waitFor(`document.querySelector('#fileinfo').textContent.includes('re_pe_hzn.exe') && document.querySelector('#status').textContent.startsWith('完成：') && document.querySelector('#result').textContent.includes('re_pe_hzn.exe')`)) {
+        throw new Error('re_pe_hzn.exe 未完成分析');
+      }
+      await ev(`(() => { const b = document.querySelector('[data-re-open]'); if (!b) throw new Error('no re btn'); b.click(); })()`);
+      if (!await waitFor(`getComputedStyle(document.querySelector('#pane-re')).display !== 'none' && !document.querySelector('#re-upx-card').hidden && document.querySelector('#re-upx-title').textContent.includes('魔改 UPX') && document.querySelector('#re-upx-run').textContent.includes('修复 UPX 头并脱壳')`)) {
+        throw new Error('RE 魔改 UPX 卡片异常：' + await ev(`JSON.stringify({ title: document.querySelector('#re-upx-title').textContent, detail: document.querySelector('#re-upx-detail').textContent, run: document.querySelector('#re-upx-run').textContent, fileNote: document.querySelector('#re-file-note').textContent, hidden: document.querySelector('#re-upx-card').hidden })`));
+      }
+      const reHznDetect = await ev(`({ title: document.querySelector('#re-upx-title').textContent, detail: document.querySelector('#re-upx-detail').textContent, autoHidden: document.querySelector('#re-auto-card').hidden })`);
+      if (!reHznDetect.detail.includes('HZN!') || !reHznDetect.detail.includes('HZN0') || !reHznDetect.autoHidden) {
+        throw new Error('RE 魔改 UPX 内容异常：' + JSON.stringify(reHznDetect));
+      }
+      await ev(`(() => {
+        window.__hznCalls = [];
+        const orig = window.MDZ.companionRun;
+        window.__hznOrig = orig;
+        window.MDZ.companionRun = async (url, token, payload) => {
+          window.__hznCalls.push({ tool: payload.tool, action: payload.action, name: payload.name, data_b64: payload.data_b64 });
+          return { ok: true, exit: 0, stdout: 'Unpacked 1 file.', stderr: '', artifacts: [{ name: 'upx-unpacked.bin', size: 1554, b64: ${JSON.stringify(rePeB64)} }] };
+        };
+        document.querySelector('#re-upx-run').click();
+      })()`);
+      if (!await waitFor(`document.querySelector('#re-action-note').textContent.includes('脱壳成功') && document.querySelector('#re-action-note').textContent.includes('已自动修复') && document.querySelector('#re-file-note').textContent.includes('unpacked-re_pe_hzn.exe')`, 15000)) {
+        throw new Error('RE 魔改 UPX 修复脱壳失败：' + await ev(`document.querySelector('#re-action-note').textContent + ' / ' + document.querySelector('#re-upx-note').textContent + ' / ' + document.querySelector('#re-file-note').textContent`));
+      }
+      const hznDone = await ev(`({ calls: window.__hznCalls, note: document.querySelector('#re-action-note').textContent, fileNote: document.querySelector('#re-file-note').textContent })`);
+      const hznSent = Buffer.from(hznDone.calls[0].data_b64 || '', 'base64');
+      const hznText = hznSent.toString('latin1');
+      if (hznDone.calls.length !== 1 || hznDone.calls[0].tool !== 'upx' || hznDone.calls[0].name !== 're_pe_hzn.exe' ||
+          !hznText.includes('5.00\x00UPX!') || !hznText.includes('UPX0') || !hznText.includes('UPX1') || hznText.includes('HZN!') ||
+          !hznDone.note.includes('OEP 0x140001000') || !hznDone.note.includes('HZN! → UPX!')) {
+        throw new Error('RE 魔改 UPX 修复结果异常：' + JSON.stringify({ calls: hznDone.calls.map(c => ({ tool: c.tool, name: c.name, len: (c.data_b64 || '').length })), note: hznDone.note, hasUpx: hznText.includes('UPX!') }));
+      }
+      extra.reHznFix = { note: hznDone.note, sentBytes: hznSent.length };
+      await ev(`window.MDZ.companionRun = window.__hznOrig`);
+
+      // 7) 逆向页：校验循环自动识别卡片 → 「去求解台」
+      await ev(`document.querySelector('#viewtabs [data-view="analysis"]').click(); document.querySelector('#status').textContent = ''`);
+      await send('DOM.setFileInputFiles', { files: [solverCheckFile], nodeId }, S);
+      if (!await waitFor(`document.querySelector('#fileinfo').textContent.includes('solver_check.exe') && document.querySelector('#status').textContent.startsWith('完成：')`)) {
+        throw new Error('solver_check.exe 未完成分析');
+      }
+      await ev(`(() => { const b = document.querySelector('[data-re-open]'); if (!b) throw new Error('no re btn'); b.click(); })()`);
+      if (!await waitFor(`!document.querySelector('#re-auto-card').hidden && document.querySelector('#re-auto-result').textContent.includes('flag{auto_loop_ok}') && document.querySelector('#re-auto-detail').textContent.includes('校验循环')`)) {
+        throw new Error('RE 自动校验循环卡片异常：' + await ev(`JSON.stringify({ hidden: document.querySelector('#re-auto-card').hidden, detail: document.querySelector('#re-auto-detail').textContent, result: document.querySelector('#re-auto-result').textContent, summary: document.querySelector('#re-summary').textContent.slice(0, 100) })`));
+      }
+      const reAuto = await ev(`document.querySelector('#re-auto-result').textContent`);
+      if (!reAuto.includes('0x140002140') || !reAuto.includes('x + 0x15')) throw new Error('RE 自动卡片内容异常：' + reAuto);
+      await ev(`document.querySelector('#re-auto-to-solver').click()`);
+      if (!await waitFor(`getComputedStyle(document.querySelector('#pane-solver')).display !== 'none' && document.querySelector('#solver-source-note').textContent.includes('solver_check.exe')`)) {
+        throw new Error('RE 去求解台联动失败：' + await ev(`document.querySelector('#solver-source-note').textContent`));
+      }
+      extra.reAuto = { card: reAuto.slice(0, 120) };
+
+      // 8) 运行计算：JS 片段（离线 Worker）
+      await ev(`(() => {
+        document.querySelector('#solver-sub-run').click();
+        const rm = document.querySelector('#solver-run-mode'); rm.value = 'js'; rm.dispatchEvent(new Event('change'));
+        document.querySelector('#solver-code').value = "console.log('flag{js_run_cdp}'); 6*7";
+        document.querySelector('#solver-code-run').click();
+      })()`);
+      if (!await waitFor(`document.querySelector('#solver-output').textContent.includes('flag{js_run_cdp}') && document.querySelector('#solver-output').textContent.includes('=> 42') && document.querySelector('#solver-flags').textContent.includes('flag{js_run_cdp}') && document.querySelector('#solver-code-note').textContent.includes('运行完成')`, 15000)) {
+        throw new Error('求解台 JS 运行失败：' + await ev(`document.querySelector('#solver-output').textContent + ' / ' + document.querySelector('#solver-code-note').textContent + ' / ' + document.querySelector('#solver-output-note').textContent`));
+      }
+      const jsRun = await ev(`({ out: document.querySelector('#solver-output').textContent, note: document.querySelector('#solver-code-note').textContent, outputNote: document.querySelector('#solver-output-note').textContent, flags: document.querySelector('#solver-flags').textContent })`);
+      if (!jsRun.outputNote.includes('JS Worker') || !jsRun.flags.includes('运行输出')) throw new Error('JS 运行展示异常：' + JSON.stringify(jsRun));
+      extra.solverJs = { out: jsRun.out.slice(0, 80), outputNote: jsRun.outputNote };
+      // JS 运行期 SyntaxError 不重跑（副作用只执行一次）
+      await ev(`(() => { document.querySelector('#solver-code').value = "console.log('once_marker'); JSON.parse('{bad')"; document.querySelector('#solver-code-run').click(); })()`);
+      if (!await waitFor(`document.querySelector('#solver-code-note').textContent.includes('运行失败') && document.querySelector('#solver-output').textContent.includes('once_marker')`, 15000)) {
+        throw new Error('JS 运行期语法错误未走失败路径：' + await ev(`document.querySelector('#solver-output').textContent + ' / ' + document.querySelector('#solver-code-note').textContent`));
+      }
+      const jsOnce = await ev(`({ out: document.querySelector('#solver-output').textContent, hits: (document.querySelector('#solver-output').textContent.match(/once_marker/g) || []).length })`);
+      if (jsOnce.hits !== 1) throw new Error('JS 运行期 SyntaxError 被执行了多次：' + JSON.stringify(jsOnce));
+
+      // 9) 运行计算：Python 片段（桩 companion）
+      await ev(`(() => {
+        const rm = document.querySelector('#solver-run-mode'); rm.value = 'python'; rm.dispatchEvent(new Event('change'));
+        document.querySelector('#solver-code').value = "print('flag{py_run_cdp}')";
+        window.__pyOrig = window.MDZ.companionRun;
+        window.__pyCalls = [];
+        window.MDZ.companionRun = async (url, token, payload) => {
+          window.__pyCalls.push({ tool: payload.tool, action: payload.action, name: payload.name, dataLen: (payload.data_b64 || '').length, stdinLen: (payload.stdin_b64 || '').length, code: payload.fields && payload.fields.code });
+          return { ok: true, exit: 0, stdout: 'flag{py_run_cdp}\\n', stderr: '', duration_ms: 5, command: 'python snippet.py', artifacts: [] };
+        };
+        document.querySelector('#solver-code-run').click();
+      })()`);
+      if (!await waitFor(`document.querySelector('#solver-output').textContent.includes('flag{py_run_cdp}') && document.querySelector('#solver-flags').textContent.includes('flag{py_run_cdp}') && document.querySelector('#solver-output-note').textContent.includes('Python · exit 0')`, 15000)) {
+        throw new Error('求解台 Python 运行失败：' + await ev(`document.querySelector('#solver-output').textContent + ' / ' + document.querySelector('#solver-code-note').textContent + ' / ' + document.querySelector('#solver-output-note').textContent`));
+      }
+      const pyRun = await ev(`({ calls: window.__pyCalls, note: document.querySelector('#solver-code-note').textContent, outNote: document.querySelector('#solver-output-note').textContent })`);
+      if (pyRun.calls.length !== 1 || pyRun.calls[0].tool !== 'builtin' || pyRun.calls[0].action !== 'run.python' ||
+          pyRun.calls[0].name !== 'solver_check.exe' || pyRun.calls[0].dataLen < 100 || pyRun.calls[0].stdinLen < 100 || !String(pyRun.calls[0].code).includes("print('flag{py_run_cdp}')")) {
+        throw new Error('求解台 Python 调用参数异常：' + JSON.stringify(pyRun.calls));
+      }
+      await ev(`window.MDZ.companionRun = window.__pyOrig`);
+      extra.solverPy = { call: { tool: pyRun.calls[0].tool, action: pyRun.calls[0].action, name: pyRun.calls[0].name, dataLen: pyRun.calls[0].dataLen }, outNote: pyRun.outNote };
+
+      // 10) 运行计算：题目文件（桩 companion）+ 输出作为新输入
+      await ev(`(() => {
+        const rm = document.querySelector('#solver-run-mode'); rm.value = 'file'; rm.dispatchEvent(new Event('change'));
+        document.querySelector('#solver-runfile-current').click();
+        window.__fileOrig = window.MDZ.companionRun;
+        window.__fileCalls = [];
+        window.MDZ.companionRun = async (url, token, payload) => {
+          window.__fileCalls.push({ tool: payload.tool, action: payload.action, name: payload.name, data_b64: payload.data_b64, stdinLen: (payload.stdin_b64 || '').length });
+          return { ok: true, exit: 0, stdout: 'flag{file_run_cdp}\\n', stderr: '', duration_ms: 7, command: 'solver_check.exe', artifacts: [] };
+        };
+        document.querySelector('#solver-runfile-run').click();
+      })()`);
+      if (!await waitFor(`document.querySelector('#solver-output').textContent.includes('flag{file_run_cdp}') && document.querySelector('#solver-flags').textContent.includes('flag{file_run_cdp}') && document.querySelector('#solver-output-note').textContent.includes('运行题目文件 · exit 0')`, 15000)) {
+        throw new Error('求解台文件运行失败：' + await ev(`document.querySelector('#solver-output').textContent + ' / ' + document.querySelector('#solver-runfile-note').textContent + ' / ' + document.querySelector('#solver-output-note').textContent`));
+      }
+      const fileRun = await ev(`({ calls: window.__fileCalls.map(c => ({ tool: c.tool, action: c.action, name: c.name, data_b64: c.data_b64, stdinLen: c.stdinLen })), note: document.querySelector('#solver-runfile-note').textContent, outNote: document.querySelector('#solver-output-note').textContent })`);
+      const fileSent = Buffer.from(fileRun.calls[0].data_b64 || '', 'base64');
+      if (fileRun.calls.length !== 1 || fileRun.calls[0].tool !== 'builtin' || fileRun.calls[0].action !== 'run.file' ||
+          fileRun.calls[0].name !== 'solver_check.exe' || fileSent.subarray(0, 2).toString('latin1') !== 'MZ' || fileRun.calls[0].stdinLen !== 0) {
+        throw new Error('求解台文件运行参数异常：' + JSON.stringify({ call: { tool: fileRun.calls[0].tool, action: fileRun.calls[0].action, name: fileRun.calls[0].name }, head: fileSent.subarray(0, 4).toString('hex') }));
+      }
+      await ev(`window.MDZ.companionRun = window.__fileOrig`);
+      await ev(`(() => { const b = document.querySelector('#solver-output-to-input'); if (b.hidden) throw new Error('output actions hidden'); b.click(); })()`);
+      if (!await waitFor(`document.querySelector('#solver-input').value.includes('flag{file_run_cdp}') && document.querySelector('#solver-source-note').textContent.includes('文本输入')`)) {
+        throw new Error('求解台 输出作为新输入 失败：' + await ev(`document.querySelector('#solver-source-note').textContent + ' / ' + document.querySelector('#solver-input').value`));
+      }
+      await ev(`document.querySelector('#solver-run-all').click()`);
+      if (!await waitFor(`document.querySelector('#solver-status').textContent.startsWith('完成：') && document.querySelector('#solver-flags').textContent.includes('flag{file_run_cdp}')`, 20000)) {
+        throw new Error('求解台 输出重跑失败：' + await ev(`document.querySelector('#solver-status').textContent + ' / ' + document.querySelector('#solver-flags').textContent`));
+      }
+      extra.solverFile = { action: fileRun.calls[0].action, name: fileRun.calls[0].name, size: fileSent.length, outNote: fileRun.outNote };
+
+      // 11) 算式 / 哈希
+      await ev(`(() => {
+        const rm = document.querySelector('#solver-run-mode'); rm.value = 'calc'; rm.dispatchEvent(new Event('change'));
+        document.querySelector('#solver-calc-expr').value = '0x666c61677b63616c635f6364707d';
+        document.querySelector('#solver-calc-run').click();
+      })()`);
+      if (!await waitFor(`document.querySelector('#solver-calc-results').textContent.includes('flag{calc_cdp}') && document.querySelector('#solver-flags').textContent.includes('flag{calc_cdp}')`, 10000)) {
+        throw new Error('求解台算式求值失败：' + await ev(`document.querySelector('#solver-calc-results').textContent + ' / ' + document.querySelector('#solver-calc-note').textContent`));
+      }
+      await ev(`(() => { document.querySelector('#solver-hash-input').value = 'abc'; document.querySelector('#solver-hash-run').click(); })()`);
+      if (!await waitFor(`document.querySelector('#solver-hash-results').textContent.includes('900150983cd24fb0d6963f7d28e17f72') && document.querySelector('#solver-hash-results').textContent.includes('ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad') && document.querySelector('#solver-hash-results').textContent.includes('SHA-512')`, 10000)) {
+        throw new Error('求解台哈希计算失败：' + await ev(`document.querySelector('#solver-hash-results').textContent + ' / ' + document.querySelector('#solver-hash-note').textContent`));
+      }
+      extra.solverCalc = await ev(`({ calc: document.querySelector('#solver-calc-results').textContent.slice(0, 80), hashNote: document.querySelector('#solver-hash-note').textContent })`);
+      await ev(`document.querySelector('#viewtabs [data-view="analysis"]').click()`);
+    }
 
     // Worker 异步建不起来（启动失败）时，在飞的任务要用主线程补跑，不能整批失败。
     await send('Page.navigate', { url: PAGE }, S);

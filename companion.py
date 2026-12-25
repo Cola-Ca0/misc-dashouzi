@@ -41,7 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlparse
 
-VERSION = "0.9.0"
+VERSION = "0.10.0"
 MAX_BODY = 64 * 1024 * 1024
 MAX_RAW = 48 * 1024 * 1024
 MAX_OUTPUT = 4 * 1024 * 1024
@@ -49,6 +49,8 @@ MAX_ERR = 1024 * 1024
 MAX_ARTIFACT_TOTAL = 32 * 1024 * 1024
 MAX_ARTIFACT_FILES = 64
 MAX_PASSWORD = 256
+MAX_STDIN = 4 * 1024 * 1024
+MAX_CODE = 256 * 1024
 DEFAULT_TIMEOUT = 60
 
 TOOL_NAMES = ("zsteg", "binwalk", "exiftool", "steghide", "bkcrack", "zbarimg", "upx")
@@ -75,6 +77,9 @@ ACTIONS = {
     "upx.unpack": {"tool": "upx", "mode": "files", "label": "UPX 脱壳"},
     # 内置动作：不依赖任何外部程序，纯 Python 完成
     "lzma.decompress": {"tool": "builtin", "mode": "text", "label": "LZMA 解压（内置）"},
+    # 求解台的「运行计算」：只由 /api/run 调，不在外部工具面板里列出
+    "run.python": {"tool": "builtin", "mode": "text", "label": "运行 Python 片段", "internal": True},
+    "run.file": {"tool": "builtin", "mode": "text", "label": "运行题目文件", "internal": True},
 }
 
 PASSWORD_FIELD = {
@@ -89,6 +94,8 @@ PASSWORD_FIELD = {
 def action_specs() -> list[dict]:
     specs = []
     for action_id, meta in ACTIONS.items():
+        if meta.get("internal"):
+            continue
         fields = []
         if action_id == "zsteg.extract":
             fields = [{
@@ -136,7 +143,13 @@ def sanitize_name(name: str | None) -> str:
         base = "_" + base
     if not base or base in (".", ".."):
         base = "upload.bin"
-    return base[:120]
+    if len(base) > 120:
+        stem, ext = os.path.splitext(base)
+        if ext and len(ext) <= 40 and stem:
+            base = stem[:max(1, 120 - len(ext))] + ext
+        else:
+            base = base[:120]
+    return base
 
 
 def _is_loopback(host: str) -> bool:
@@ -188,6 +201,22 @@ def _cleanup_temp(td: str) -> None:
             return
         except OSError:
             time.sleep(0.1)
+    # Windows 上只读文件/目录会让 rmtree 一直失败：先尽量改可写再删
+    try:
+        os.chmod(td, 0o777)
+    except OSError:
+        pass
+    for root, dirs, files in os.walk(td):
+        for nm in files:
+            try:
+                os.chmod(os.path.join(root, nm), 0o666)
+            except OSError:
+                pass
+        for nm in dirs:
+            try:
+                os.chmod(os.path.join(root, nm), 0o777)
+            except OSError:
+                pass
     shutil.rmtree(td, ignore_errors=True)
 
 
@@ -308,11 +337,12 @@ def build_command(action: str, file_path: str, fields: dict) -> tuple[list[str],
     raise CompanionError("未知动作：" + str(action))
 
 
-def _run_limited(argv: list[str], cwd: str, timeout: int) -> tuple[int, bytes, bytes, bool, bool]:
+def _run_limited(argv: list[str], cwd: str, timeout: int,
+                 stdin_data: bytes | None = None) -> tuple[int, bytes, bytes, bool, bool]:
     """运行并限制捕获量；超出部分继续排空但不保存。"""
     kwargs = {
         "cwd": cwd,
-        "stdin": subprocess.DEVNULL,
+        "stdin": subprocess.DEVNULL if stdin_data is None else subprocess.PIPE,
         "stdout": subprocess.PIPE,
         "stderr": subprocess.PIPE,
     }
@@ -320,7 +350,29 @@ def _run_limited(argv: list[str], cwd: str, timeout: int) -> tuple[int, bytes, b
         kwargs["creationflags"] = 0x08000000  # CREATE_NO_WINDOW
     else:
         kwargs["start_new_session"] = True
-    proc = subprocess.Popen(argv, **kwargs)
+    try:
+        proc = subprocess.Popen(argv, **kwargs)
+    except OSError as e:
+        raise CompanionError(f"无法启动程序：{e}", 400)
+    pgid = None
+    if os.name != "nt":
+        try:
+            pgid = os.getpgid(proc.pid)
+        except Exception:
+            pgid = None
+    if stdin_data is not None:
+        # 在独立线程里写 stdin，避免子进程不读 stdin 又狂写 stdout 时互等堵死
+        def feed():
+            try:
+                proc.stdin.write(stdin_data)
+            except Exception:
+                pass
+            finally:
+                try:
+                    proc.stdin.close()
+                except Exception:
+                    pass
+        threading.Thread(target=feed, daemon=True).start()
     out = bytearray()
     err = bytearray()
     truncated = [False, False]
@@ -363,13 +415,25 @@ def _run_limited(argv: list[str], cwd: str, timeout: int) -> tuple[int, bytes, b
         raise CompanionError(f"工具超时（>{timeout}s）", 504)
     for t in threads:
         t.join(timeout=1)
+    if any(t.is_alive() for t in threads):
+        # 直接子进程已退出但孙进程还占着管道 / cwd：POSIX 用启动前记下的进程组杀掉整组；
+        # Windows 无法在父进程退出后 taskkill 子树，且关闭被孙进程握着的管道会阻塞，所以只标记截断并返回。
+        if pgid is not None:
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except Exception:
+                pass
+        for t in threads:
+            t.join(timeout=1)
+        truncated[0] = True
     return code, bytes(out), bytes(err), truncated[0], truncated[1]
 
 
-def _collect_artifacts(workdir: str, input_name: str) -> tuple[list[dict], list[str]]:
+def _collect_artifacts(workdir: str, input_name) -> tuple[list[dict], list[str]]:
     artifacts = []
     skipped = []
     total = 0
+    skip = set(input_name) if isinstance(input_name, (set, frozenset, list, tuple)) else {input_name}
     for root, dirs, files in os.walk(workdir):
         dirs[:] = [d for d in dirs if not os.path.islink(os.path.join(root, d))]
         for fn in files:
@@ -377,7 +441,7 @@ def _collect_artifacts(workdir: str, input_name: str) -> tuple[list[dict], list[
             if os.path.islink(full):
                 continue
             rel = os.path.relpath(full, workdir).replace(os.sep, "/")
-            if rel == input_name:
+            if rel in skip:
                 continue
             try:
                 size = os.path.getsize(full)
@@ -484,9 +548,109 @@ def run_lzma_action(data: bytes, offset: str | None = None) -> dict:
     raise CompanionError("文件里没找到可解的 LZMA 流" + ("：" + last_err if last_err else ""))
 
 
+def run_script_action(action: str, data: bytes, name: str, fields: dict,
+                      timeout: int = DEFAULT_TIMEOUT, stdin_data: bytes | None = None) -> dict:
+    """求解台内置的「运行 Python 片段 / 运行题目文件」：在本机临时目录执行，捕获输出与产物。
+
+    只由本机 loopback+token 鉴权的 /api/run 调用；会真实执行用户提供的代码/文件。
+    """
+    if action not in ("run.python", "run.file"):
+        raise CompanionError("未知动作：" + str(action))
+    fields = fields or {}
+    if not isinstance(fields, dict):
+        raise CompanionError("fields 必须是对象")
+    safe_name = sanitize_name(name)
+    td = tempfile.mkdtemp(prefix="mdz-run-")
+    try:
+        if action == "run.python":
+            code = fields.get("code")
+            if not isinstance(code, str) or not code.strip():
+                raise CompanionError("缺少要运行的 Python 代码（fields.code）")
+            if len(code.encode("utf-8")) > MAX_CODE:
+                raise CompanionError("代码太长（>256KB）")
+            skip = {"snippet.py"}
+            ctx_name = safe_name
+            if ctx_name.lower() == "snippet.py":
+                ctx_name = "input.bin"
+            if data:
+                with open(os.path.join(td, ctx_name), "wb") as fh:
+                    fh.write(data)
+                skip.add(ctx_name)
+            script = os.path.join(td, "snippet.py")
+            with open(script, "w", encoding="utf-8", newline="\n") as fh:
+                fh.write(code)
+            py = sys.executable or shutil.which("python") or "python"
+            argv = [py, "-I", "-u", script]
+            display = "python snippet.py" + (" [input: " + ctx_name + "]" if data else "")
+            label = ACTIONS["run.python"]["label"]
+        else:
+            # 运行题目文件：data 就是文件本体
+            path = os.path.join(td, safe_name)
+            with open(path, "wb") as fh:
+                fh.write(data)
+            ext = os.path.splitext(safe_name)[1].lower()
+            if ext == ".py":
+                py = sys.executable or shutil.which("python") or "python"
+                argv = [py, "-I", "-u", path]
+                display = "python " + safe_name
+            elif ext == ".exe":
+                if os.name != "nt":
+                    raise CompanionError("Windows 可执行文件（.exe）只能在 Windows 本机运行")
+                argv = [path]
+                display = safe_name
+            elif ext in (".bat", ".cmd"):
+                if os.name != "nt":
+                    raise CompanionError(".bat / .cmd 只能在 Windows 上运行")
+                argv = ["cmd.exe", "/c", path]
+                display = "cmd /c " + safe_name
+            elif ext == ".sh":
+                sh = shutil.which("sh") or shutil.which("bash")
+                if not sh:
+                    raise CompanionError("找不到 sh / bash，无法运行 .sh 文件")
+                argv = [sh, path]
+                display = "sh " + safe_name
+            elif ext in (".js", ".mjs", ".cjs"):
+                node = shutil.which("node")
+                if not node:
+                    raise CompanionError("找不到 node，无法运行 .js 文件")
+                argv = [node, path]
+                display = "node " + safe_name
+            elif ext == ".ps1":
+                ps = shutil.which("powershell") or shutil.which("pwsh")
+                if not ps:
+                    raise CompanionError("找不到 PowerShell，无法运行 .ps1 文件")
+                argv = [ps, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", path]
+                display = "powershell -File " + safe_name
+            else:
+                raise CompanionError("不支持的扩展名：" + (ext or "(无)") + "（支持 .py .exe .bat .cmd .sh .js .ps1）")
+            skip = {safe_name}
+            label = ACTIONS["run.file"]["label"]
+        t0 = time.time()
+        code, out, err, out_cut, err_cut = _run_limited(argv, td, timeout, stdin_data)
+        artifacts, skipped = _collect_artifacts(td, skip)
+        return {
+            "ok": True,
+            "version": VERSION,
+            "tool": "builtin",
+            "action": action,
+            "label": label,
+            "mode": "text",
+            "command": display,
+            "exit": code,
+            "duration_ms": round((time.time() - t0) * 1000),
+            "stdout": out.decode("utf-8", "replace"),
+            "stderr": err.decode("utf-8", "replace"),
+            "truncated": {"stdout": out_cut, "stderr": err_cut},
+            "artifacts": artifacts,
+            "skipped": skipped,
+        }
+    finally:
+        _cleanup_temp(td)
+
+
 def run_action(tool: str, action: str, data: bytes, name: str,
                fields: dict | None = None, fake: bool = False,
-               timeout: int = DEFAULT_TIMEOUT) -> dict:
+               timeout: int = DEFAULT_TIMEOUT, stdin_data: bytes | None = None) -> dict:
     fields = fields or {}
     # 内置动作：不需要外部程序，也不写临时文件
     if action == "lzma.decompress":
@@ -495,6 +659,12 @@ def run_action(tool: str, action: str, data: bytes, name: str,
         if len(data) > MAX_RAW:
             raise CompanionError("文件太大（>48MB）", 413)
         return run_lzma_action(data, fields.get("offset") if isinstance(fields, dict) else None)
+    if action in ("run.python", "run.file"):
+        if tool != "builtin":
+            raise CompanionError("工具/动作不匹配")
+        if len(data) > MAX_RAW:
+            raise CompanionError("文件太大（>48MB）", 413)
+        return run_script_action(action, data, name, fields, timeout=timeout, stdin_data=stdin_data)
     if tool not in TOOL_NAMES:
         raise CompanionError("未知工具：" + str(tool))
     if action not in ACTIONS or ACTIONS[action]["tool"] != tool:
@@ -1803,6 +1973,17 @@ class Handler(BaseHTTPRequestHandler):
         fields = payload.get("fields") or {}
         if not isinstance(fields, dict):
             raise CompanionError("fields 必须是对象")
+        stdin_b64 = payload.get("stdin_b64") or ""
+        if not isinstance(stdin_b64, str):
+            raise CompanionError("stdin_b64 必须是字符串")
+        stdin_data = None
+        if stdin_b64:
+            try:
+                stdin_data = base64.b64decode(stdin_b64, validate=True)
+            except Exception:
+                raise CompanionError("stdin_b64 不是合法 base64")
+            if len(stdin_data) > MAX_STDIN:
+                raise CompanionError("stdin 太大（>4MB）", 413)
         with self.server.run_lock:
             return run_action(
                 str(payload.get("tool") or ""),
@@ -1812,6 +1993,7 @@ class Handler(BaseHTTPRequestHandler):
                 fields,
                 fake=self.server.fake,
                 timeout=self.server.timeout,
+                stdin_data=stdin_data,
             )
 
     def _scan_start(self, payload: dict) -> dict:

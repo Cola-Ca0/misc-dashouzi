@@ -157,12 +157,50 @@
       if (b[i + 1] === 0x50 && b[i + 2] === 0x58 && b[i + 3] === 0x21) magics.push(i);
       pos = i + 1;
     }
+    // 魔改 UPX：UPX 压缩头里 "版本串\0UPX!" 的魔数被改名（例如 5.00\0HZN!）。
+    // 在 "!" 字节处回看 8 字节：d.dd\0XXX!
+    const peFormat = format === 'PE';
+    const rawFake = [];
+    if (peFormat) {
+      for (let i = 8; i < b.length && rawFake.length < 8; i++) {
+        if (b[i] !== 0x21) continue;
+        if (b[i - 4] !== 0x00) continue;
+        const v0 = b[i - 8], v1 = b[i - 7], v2 = b[i - 6], v3 = b[i - 5];
+        if (!(v0 >= 0x30 && v0 <= 0x39) || v1 !== 0x2e || !(v2 >= 0x30 && v2 <= 0x39) || !(v3 >= 0x30 && v3 <= 0x39)) continue;
+        const token = String.fromCharCode(b[i - 3], b[i - 2], b[i - 1], 0x21);
+        if (!/^[A-Za-z0-9_]{3}!$/.test(token) || token === 'UPX!') continue;
+        rawFake.push({ offset: i - 3, token, version: String.fromCharCode(v0, v1, v2, v3) });
+      }
+    }
     const secNames = [];
     for (const s of sections) {
       if (/^\.?UPX[0-9]?$/i.test(s.name) && secNames.indexOf(s.name) < 0) secNames.push(s.name);
     }
+    // 改名的 UPX 节名：同一前缀 + 连续数字（HZN0/HZN1/HZN2）
+    const renamedGroups = new Map();
+    for (const s of sections) {
+      const m = /^([A-Za-z0-9_]{2,4})([0-9])$/.exec(s.name || '');
+      if (!m) continue;
+      if (/^UPX$/i.test(m[1])) continue;
+      if (!renamedGroups.has(m[1])) renamedGroups.set(m[1], []);
+      renamedGroups.get(m[1]).push({ name: s.name, digit: m[2] });
+    }
+    let renamedPrefix = null, renamedNames = [];
+    if (peFormat) {
+      for (const [prefix, list] of renamedGroups) {
+        const digits = new Set(list.map(x => x.digit));
+        if (list.length >= 2 && digits.has('0') && digits.has('1')) { renamedPrefix = prefix; renamedNames = list.map(x => x.name); break; }
+      }
+    }
+    // 只有和改名节名前缀一致，或「标准 UPX 节名在但魔数被改名」时才认这个改名魔数；
+    // 普通 PE 里偶然出现的 "d.dd\0XXX!" 字节序列不算 UPX 特征。
+    const fakeMagics = rawFake.filter(fm => renamedPrefix
+      ? fm.token.slice(0, 3) === renamedPrefix
+      : (secNames.length > 0 && magics.length === 0));
     let version = '';
+    for (const fm of fakeMagics) { version = fm.version; break; }
     for (const i of magics) {
+      if (version) break;
       const tail = latin(b, Math.max(0, i - 8), Math.min(8, i));
       const m = /(\d+\.\d+)\x00?$/.exec(tail);
       if (m) { version = m[1]; break; }
@@ -175,15 +213,81 @@
       }
       if (/This file is packed with the UPX executable packer|upx\.sf\.net/i.test(s.text)) textHint = true;
     }
-    const detected = magics.length > 0 || secNames.length > 0 || textHint;
-    const standard = magics.length > 0 && (format !== 'PE' || secNames.length > 0);
+    const fakeHit = fakeMagics.length > 0;
+    const renamedHit = !!(renamedPrefix && (fakeHit || version));
+    const detected = magics.length > 0 || secNames.length > 0 || textHint || fakeHit || renamedHit;
+    const standard = magics.length > 0 && (format !== 'PE' || secNames.length > 0) && !fakeHit && !renamedPrefix;
     const modified = detected && !standard;
+    const repairable = format === 'PE' && (!!fakeHit || (!!renamedPrefix && magics.length > 0)) && (!!renamedPrefix || secNames.length > 0);
     const evidence = [];
     for (const i of magics.slice(0, 4)) evidence.push('UPX! 魔数 @0x' + i.toString(16));
+    for (const fm of fakeMagics.slice(0, 2)) evidence.push('魔数 ' + fm.token + ' @0x' + fm.offset.toString(16) + '（疑似改名自 UPX!）');
     if (secNames.length) evidence.push('节名 ' + secNames.join(' / '));
+    if (renamedNames.length) evidence.push('节名 ' + renamedNames.join(' / ') + '（疑似改名自 UPX0–UPX2）');
     if (version) evidence.push('版本 ' + version);
     if (textHint) evidence.push('UPX 说明字符串');
-    return { detected, standard, modified, version, magics: magics.slice(0, 16), sectionNames: secNames, evidence, textHint };
+    return {
+      detected, standard, modified, version, magics: magics.slice(0, 16), sectionNames: secNames,
+      fakeMagics: fakeMagics.slice(0, 8), renamedPrefix, renamedNames, repairable, evidence, textHint
+    };
+  }
+
+  // 魔改 UPX 头自动修复：把改名的魔数/节名改回 UPX!/UPX0·UPX1·UPX2（仅 PE；UPX 只认这两处）。
+  function repairUpx(input, info) {
+    const b = toU8(input);
+    if (b.length < 0x40 || b[0] !== 0x4D || b[1] !== 0x5A) return { ok: false, error: '不是 PE 文件' };
+    let inf = info;
+    if (!inf || !inf.packer) {
+      const p = parsePE(b);
+      if (!p || p.error || p.ok === false) return { ok: false, error: (p && p.error) || 'PE 头解析失败' };
+      inf = p;
+      inf.packer = { upx: detectUpx(b, inf.sections || [], [], 'PE') };
+    }
+    const upx = inf.packer && inf.packer.upx;
+    if (!upx || !upx.detected) return { ok: false, error: '没有识别到 UPX 特征' };
+    if (upx.standard) return { ok: false, error: '这是标准 UPX，不需要修复' };
+    if ((!upx.fakeMagics || !upx.fakeMagics.length) && !upx.renamedPrefix) return { ok: false, error: '没有找到可修复的魔改魔数（只支持改名型魔改）' };
+    const out = new Uint8Array(b.length);
+    out.set(b);
+    const changes = [];
+    for (const fm of upx.fakeMagics) {
+      if (fm.offset < 0 || fm.offset + 4 > out.length) continue;
+      const from = latin(out, fm.offset, 4);
+      if (from === 'UPX!') continue;
+      out[fm.offset] = 0x55; out[fm.offset + 1] = 0x50; out[fm.offset + 2] = 0x58; out[fm.offset + 3] = 0x21;
+      changes.push({ offset: fm.offset, from, to: 'UPX!', what: '魔数' });
+    }
+    // 节头里的节名：按前缀 + 数字映射到 UPX<数字>（写入 8 字节名字段）
+    if (upx.renamedPrefix) {
+      const peOff = rd32(b, 0x3C, true);
+      const nsec = rd16(b, peOff + 6, true);
+      const optSize = rd16(b, peOff + 20, true);
+      const secOff = peOff + 24 + optSize;
+      for (let i = 0; i < nsec; i++) {
+        const nameOff = secOff + i * 40;
+        if (nameOff < 0 || nameOff + 8 > out.length) break;
+        const raw = latin(out, nameOff, 8);
+        const nm = raw.split('\x00')[0];
+        const m = /^([A-Za-z0-9_]{2,4})([0-9])$/.exec(nm);
+        if (!m || m[1] !== upx.renamedPrefix) continue;
+        const to = 'UPX' + m[2];
+        const bytes = [0x55, 0x50, 0x58, m[2].charCodeAt(0), 0, 0, 0, 0];
+        for (let k = 0; k < 8; k++) out[nameOff + k] = bytes[k];
+        changes.push({ offset: nameOff, from: nm, to, what: '节名' });
+      }
+    }
+    if (!changes.length) return { ok: false, error: '没有可修复的字节' };
+    const parsed2 = parsePE(out);
+    let verified = false;
+    if (parsed2 && !parsed2.error) {
+      const u2 = detectUpx(out, parsed2.sections || [], [], 'PE');
+      verified = !!(u2 && u2.standard);
+    }
+    return {
+      ok: true, bytes: out, changes, verified,
+      summary: changes.map(c => c.from + ' → ' + c.to).join(' · '),
+      fakeMagic: upx.fakeMagics && upx.fakeMagics.length ? upx.fakeMagics[0].token : null, prefix: upx.renamedPrefix || null
+    };
   }
 
   const OTHER_PACKER_SECS = [
@@ -732,7 +836,7 @@
     const pk = info.packer || {};
     const upx = pk.upx || {};
     const packNames = [];
-    if (upx.detected) packNames.push(upx.standard ? ('UPX ' + (upx.version || '')) : 'UPX（疑似魔改）');
+    if (upx.detected) packNames.push(upx.standard ? ('UPX ' + (upx.version || '')) : (upx.repairable ? 'UPX（疑似魔改，可修复）' : 'UPX（疑似魔改）'));
     for (const o of pk.others || []) packNames.push(o.name + '（疑似）');
     rows.push({ k: '壳', v: packNames.length ? packNames.join(' / ') : '未发现' });
     rows.push({ k: '编译器', v: info.compilers && info.compilers.length ? info.compilers.join(' / ') : '未识别' });
@@ -1259,6 +1363,6 @@
   }
 
   Object.assign(MDZ, {
-    reInspect, reDisasm, reFindXrefs, reAddrToOffset, reOffsetToAddr
+    reInspect, reDisasm, reFindXrefs, reAddrToOffset, reOffsetToAddr, repairUpx
   });
 })(typeof globalThis !== 'undefined' ? globalThis : this);

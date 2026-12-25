@@ -89,7 +89,7 @@
       cands.push({ key: k, keyHex: k.toString(16).padStart(2, '0'), text: toText(dec), score: plainScore(dec) });
     }
     cands.sort((a, b) => b.score - a.score);
-    return { candidates: cands.slice(0, Math.min(10, (params && params.limit) || 10)) };
+    return { candidates: cands.slice(0, Math.max(1, Math.min(256, (params && params.limit) || 10))) };
   }
 
   function popcount(x) {
@@ -133,7 +133,8 @@
     }
     lengths.sort((a, b) => a.d - b.d || a.L - b.L);
     const cands = [];
-    for (const cand of lengths.slice(0, 6)) {
+    const pickLengths = params && params.exhaustive ? lengths : lengths.slice(0, 6);
+    for (const cand of pickLengths) {
       const L = cand.L;
       const key = new Uint8Array(L);
       const LC = logChance();
@@ -172,7 +173,7 @@
       });
     }
     cands.sort((a, b) => b.score - a.score);
-    return { candidates: cands.slice(0, 5) };
+    return { candidates: cands.slice(0, Math.max(1, Math.min(40, (params && params.limit) || 5))) };
   }
 
   function xorCrib(params) {

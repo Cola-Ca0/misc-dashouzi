@@ -106,7 +106,7 @@
       method: 'POST',
       headers: { 'X-MDZ-Token': token, 'Content-Type': 'application/json' },
       body: JSON.stringify(payload)
-    }, 120000);
+    }, 600000);
   }
 
   // Web 扫描任务（companion 的 /api/scan/* 端点）：启动 → 轮询 → 停止

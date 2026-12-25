@@ -1788,8 +1788,43 @@ def _re_pe_code():
     return bytes(code)
 
 
-def _re_pe_build(rename_upx=False, upx_magic=False):
-    text = _re_pe_code()
+def _solver_check_code():
+    """x64 逐字节查表校验循环：table[i] == input[i] + 0x15，循环上限 0x11（18 项）。"""
+    table_va = 0x140002140
+    code = bytearray()
+    code += b"\x55"                                # push rbp
+    code += b"\x48\x89\xe5"                        # mov rbp, rsp
+    code += b"\x48\x83\xec\x40"                    # sub rsp, 0x40
+    code += b"\xc7\x45\xfc\x00\x00\x00\x00"    # mov dword ptr [rbp-0x4], 0
+    loop_off = len(code)
+    code += b"\x8b\x45\xfc"                        # mov eax, dword ptr [rbp-0x4]
+    code += b"\x48\x98"                            # cdqe
+    code += b"\x0f\xb6\x44\x05\xd0"              # movzx eax, byte ptr [rbp+rax-0x30]
+    code += b"\x0f\xbe\xc0"                        # movsx eax, al
+    code += b"\x8d\x48\x15"                        # lea ecx, [rax+0x15]
+    code += b"\x8b\x45\xfc"                        # mov eax, dword ptr [rbp-0x4]
+    code += b"\x48\x98"                            # cdqe
+    code += b"\x48\x8d\x14\x85\x00\x00\x00\x00"  # lea rdx, [rax*4+0]
+    disp = table_va - (0x140001000 + len(code) + 7)
+    code += b"\x48\x8d\x05" + struct.pack("<i", disp)  # lea rax, [rip+disp] → 表
+    code += b"\x8b\x04\x02"                        # mov eax, dword ptr [rdx+rax]
+    code += b"\x39\xc1"                            # cmp ecx, eax
+    code += b"\x74\x00"                            # je next
+    code += b"\x83\x45\xfc\x01"                  # add dword ptr [rbp-0x4], 1
+    code += b"\x83\x7d\xfc\x11"                  # cmp dword ptr [rbp-0x4], 0x11
+    code += b"\x7e" + struct.pack("<b", loop_off - (len(code) + 2))  # jle loop
+    code += b"\xb8\x00\x00\x00\x00"              # mov eax, 0
+    code += b"\x48\x83\xc4\x40"                    # add rsp, 0x40
+    code += b"\x5d"                                # pop rbp
+    code += b"\xc3"                                # ret
+    return bytes(code)
+
+
+_SOLVER_AES_B64 = "U2FsdGVkX18AESIzRFVmd6DqqWTAKmoyYOFEfOtUOUW7OwSgFjhcfYbG7pUoKic3"
+
+
+def _re_pe_build(rename_upx=False, upx_magic=False, upx_prefix="UPX", check_loop=False):
+    text = _solver_check_code() if check_loop else _re_pe_code()
     rdata = bytearray(0x200)
 
     def put(off, data):
@@ -1809,9 +1844,13 @@ def _re_pe_build(rename_upx=False, upx_magic=False):
     put(0x100, b"KERNEL32.dll\x00")                 # RVA 0x2100
     put(0x120, struct.pack("<H", 0) + b"ExitProcess\x00")  # RVA 0x2120
     put(0x140, b"flag{re_pe_ok}\x00")               # RVA 0x2140
+    if check_loop:
+        flag = "flag{auto_loop_ok}"
+        table = b"".join(struct.pack("<I", ord(ch) + 0x15) for ch in flag)
+        put(0x140, table)                            # RVA 0x2140：18 个 dword
     if upx_magic:
-        put(0x160, b"5.00\x00UPX!")                 # RVA 0x2160
-    assert len(text) == 0x40 and len(rdata) == 0x200
+        put(0x160, b"5.00\x00" + upx_prefix.encode() + b"!")  # RVA 0x2160
+    assert len(text) <= 0x200 and len(rdata) == 0x200
 
     dos = bytearray(0x80)
     dos[0:2] = b"MZ"
@@ -1845,9 +1884,10 @@ def _re_pe_build(rename_upx=False, upx_magic=False):
     dd(1, 0x2080, 0x28)   # import
     dd(12, 0x20C0, 0x10)  # IAT
 
-    tname = b"UPX0\x00\x00\x00\x00" if rename_upx else b".text\x00\x00\x00"
-    rname = b"UPX1\x00\x00\x00\x00" if rename_upx else b".rdata\x00\x00"
-    secs = struct.pack("<8sIIIIIIHHI", tname, 0x40, 0x1000, 0x200, 0x200, 0, 0, 0, 0, 0x60000020)
+    tname = (upx_prefix + "0").encode().ljust(8, b"\x00") if rename_upx else b".text\x00\x00\x00"
+    rname = (upx_prefix + "1").encode().ljust(8, b"\x00") if rename_upx else b".rdata\x00\x00"
+    text_vsize = max(0x40, (len(text) + 0x1f) & ~0x1f)
+    secs = struct.pack("<8sIIIIIIHHI", tname, text_vsize, 0x1000, 0x200, 0x200, 0, 0, 0, 0, 0x60000020)
     secs += struct.pack("<8sIIIIIIHHI", rname, 0x180, 0x2000, 0x200, 0x400, 0, 0, 0, 0, 0x40000040)
 
     head = bytearray(0x200)
@@ -1870,6 +1910,18 @@ def fixture_re_pe_upx():
 
 def fixture_re_pe_suspect():
     return _re_pe_build(rename_upx=True, upx_magic=False)
+
+
+def fixture_re_pe_hzn():
+    return _re_pe_build(rename_upx=True, upx_magic=True, upx_prefix="HZN")
+
+
+def fixture_solver_check():
+    return _re_pe_build(check_loop=True)
+
+
+def fixture_solver_aes():
+    return base64.b64decode(_SOLVER_AES_B64)
 
 
 def _re_elf_bytes():
@@ -2412,6 +2464,9 @@ FIXTURES = [
     ("re_pe.exe", fixture_re_pe, ["flag{re_pe_ok}"]),
     ("re_pe_upx.exe", fixture_re_pe_upx, ["flag{re_pe_ok}"]),
     ("re_pe_suspect.exe", fixture_re_pe_suspect, ["flag{re_pe_ok}"]),
+    ("re_pe_hzn.exe", fixture_re_pe_hzn, ["flag{re_pe_ok}"]),
+    ("solver_check.exe", fixture_solver_check, []),
+    ("solver_aes.bin", fixture_solver_aes, []),
     ("re_elf.elf", fixture_re_elf, ["flag{re_elf_ok}"]),
     ("re_macho.bin", fixture_re_macho, ["flag{re_macho_ok}"]),
     ("zero_width.txt", fixture_zw_text, ["零宽字符隐写", "flag{zero_width}"]),
@@ -2467,7 +2522,7 @@ CORE_MODULES = [
     "00-util.js", "10-inflate.js", "12-encode.js", "13-lzma.js", "14-qr.js", "15-bar.js",
     "16-rsa.js", "17-quadgrams.js", "18-classic.js", "19-xor.js",
     "20-png.js", "30-jpeg.js", "40-bmp.js", "50-formats.js", "52-carrier.js", "53-pdf.js",
-    "55-archives.js", "56-zipcrack.js", "57-re.js", "60-scan.js", "61-drawn.js", "62-audio.js", "64-pcap.js", "65-diff.js",
+    "55-archives.js", "56-zipcrack.js", "57-re.js", "58-solver.js", "60-scan.js", "61-drawn.js", "62-audio.js", "64-pcap.js", "65-diff.js",
     "66-spectrum.js", "70-analyze.js", "75-companion.js", "76-changelog.js", "78-nodes.js",
 ]
 

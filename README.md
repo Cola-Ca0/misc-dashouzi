@@ -1,4 +1,4 @@
-# misc-dashouzi · misc大手子 v1.6.0
+# misc-dashouzi · misc大手子 v1.7.0
 
 **English** · [中文](README.zh-CN.md)
 
@@ -78,11 +78,21 @@ One rule runs through all six: **declared quantity ≠ actual quantity**.
 
 **Reverse engineering** — the "逆向分析" tab (static only, never executes the sample):
 - **Structure parsing** for PE (PE32 / PE32+, COFF long section names), ELF (32/64, LE/BE; PT_LOAD synthesized map when section-less) and Mach-O (thin / fat, LC_MAIN / LC_UNIXTHREAD entry, LC_SYMTAB symbols): section/segment tables, entry point (VA/RVA/file offset), imports/exports, per-section entropy, overlay, strings with offsets + VAs (ASCII and UTF-16LE)
-- **Packer / compiler fingerprints**: UPX (`UPX!` magic, `UPX0`/`UPX1` section names, version; section names without magic flagged as "likely modified"), ASPack / MPRESS / VMProtect / Themida / Enigma / PECompact section signatures; MSVC (Rich header) / GCC / MinGW / Clang / Go / Rust / .NET (CLR hint)
+- **Packer / compiler fingerprints**: UPX (`UPX!` magic, `UPX0`/`UPX1` section names, version; section names without magic flagged as "likely modified"; renamed UPX is also detected — a version string followed by renamed magic like `5.00\0HZN!` and same-prefix sections `HZN0–HZN2` is marked auto-repairable), ASPack / MPRESS / VMProtect / Themida / Enigma / PECompact section signatures; MSVC (Rich header) / GCC / MinGW / Clang / Go / Rust / .NET (CLR hint)
 - **Disassembly viewer**: x86 / x86-64 common-instruction subset linear disassembly from the entry point or any address (PE also accepts an RVA); clickable addresses and branch/call targets; annotations for strings, import IAT slots and export symbols; unknown bytes shown as `db`
 - **Find references**: linear scan of executable sections for a string VA or import IAT slot, listing referring instructions (click to disassemble there); capped at 200k instructions / 1.5 s with a truncation notice
-- **UPX unpack**: the UPX card has a one-click button that calls the local companion 0.9.0, which runs `upx.exe -d -o upx-unpacked.bin <file>` (whitelisted `upx.unpack` action); the result is loaded back into the RE tab, the original entry point (OEP) is reported, and the unpacked bytes are sent to the analyzer as well. Failures show UPX's own stderr, with a Chinese hint for `NotPackedException` / `CantUnpackException` (modified/protected UPX). Without a companion, a manual command is shown
-- Analyzer PE / ELF / Mach-O findings get a "逆向分析" button; boundaries: no decompiler, no ARM/ARM64 disassembly, no .NET/APK decompilation, common-instruction subset only, xref scan is linear-sweep
+- **UPX unpack**: the UPX card has a one-click button that calls the local companion (0.10.0), which runs `upx.exe -d -o upx-unpacked.bin <file>` (whitelisted `upx.unpack` action); for repairable modified UPX the button becomes "修复 UPX 头并脱壳": renamed magic / section names are first rewritten to `UPX!` / `UPX0–UPX2` (verified to be recognized as standard UPX), then `upx -d` runs. The result is loaded back into the RE tab, the original entry point (OEP) is reported, and the unpacked bytes are sent to the analyzer as well. Failures show UPX's own stderr, with a Chinese hint for `NotPackedException` / `CantUnpackException`. Without a companion, a manual command is shown
+- **Unpack export (for IDA)**: the toolbar "导出当前文件" button downloads whatever bytes are loaded; after a successful unpack it becomes a highlighted "导出脱壳文件（给 IDA）" button that saves the unpacked binary (e.g. `unpacked-original.exe`; PE files without an extension get `.exe`), ready to drag into IDA / Ghidra
+- **Static checker-loop solver**: recognizes byte-wise table-check loops (`input byte → ± / ^ constant or repeating XOR key → compare with static table[i]`) and inverts them into a flag candidate; the result card shows table address / loop count / transform / key, and when the loop bound checks fewer bytes than the table holds, the next table entry supplies the closing delimiter. Copy the flag or click "去求解台"
+- Analyzer PE / ELF / Mach-O findings get a "逆向分析" button; boundaries: no decompiler, no ARM/ARM64 disassembly, no .NET/APK decompilation, common-instruction subset only, xref scan is linear-sweep; the checker-loop solver only covers the classic byte-table pattern
+
+**Solver workbench** — the "求解台" tab:
+- **Input**: current analysis file / pick a file (≤64 MB) / paste text; binary files are processed as raw bytes; `Ctrl+Enter` runs everything
+- **One-click solve**: flag hunt (sidebar flag template + optional "any `prefix{...}`", across text / raw bytes / UTF-16LE / reversed / analyzer flags / decoded & decrypted candidates / checker-loop / run output) → auto decode → auto decrypt; found flags are collected with their sources and copy buttons
+- **Auto decode**: reuses the encoding brute force (Base16/32/36/45/58/62/64/85/91/92/100, Hex, URL, HTML, Unicode, QP, UU, ROT13/47, Atbash, Morse, Bacon, A1Z26, common custom base tables + multi-layer chains), ranked by readability + flag hit; click a candidate to load it as the new input. Binary inputs are first reduced to readable strings (first 8 MB, decode text capped at 64 KB)
+- **Auto decrypt**: single-byte / repeating-key XOR (text, Hex, Base64 and raw bytes are all considered), classical solvers (Caesar / affine / rail fence / Vigenère / substitution), and OpenSSL enc `Salted__` (legacy MD5/1 and modern PBKDF2-SHA256/10000 AES-256-CBC; legacy also tries AES-128-CBC; password candidates = analysis clues → custom dictionary → built-in weak list, deduped, up to 1000, stop on a flag hit)
+- **Run compute**: JS snippets (offline Worker, 5 s timeout, `console.log`/`print`, `input`, `bytes`, `name`); Python snippets (`python -I -u snippet.py` with the input file in cwd and via stdin) and challenge files (`.py/.js/.sh/.bat/.cmd/.exe/.ps1` run locally) through companion 0.10.0; expression / hash calculator (BigInt `+ - * / % ** << >> & | ^ ~`, `pow/gcd/mod/abs/min/max`, `pow(a,-1,m)`, bases 10/16/2/8 + printable ASCII, MD5/SHA-1/SHA-256/SHA-512). Output is scanned for flags and can be moved into the input or re-solved
+- **Boundaries**: JS snippets run in a Worker (no DOM) but are not a network sandbox; Python / file runs execute real code on your machine through the companion — only for trusted local challenge files; auto decode / decrypt are heuristic candidates; raw AES-GCM/CBC/CTR still live in the 加密 / 解密 tab
 
 **Everything else** — font tables (sfnt), SQLite B-tree row scanning (UTF-8/UTF-16, overflow pages, `sqlite-rows.txt`), Git loose objects and packfiles (OFS_DELTA + REF_DELTA via SHA-1 index, including bases stored later), ELF/PE/Mach-O sections and overlays, Windows shortcuts (LNK), zero-width / Unicode-Tag / variation-selector steganography, recursive analysis with SHA-256 dedup, batch of 50 files, Markdown report export (full / brief / WP template).
 
@@ -107,7 +117,7 @@ The optional `companion.py` bridge is **not required**. What used to need extern
 | steghide | Still external (its algorithm can't be replaced by LSB brute force) |
 | bkcrack | Still external (ZIP entry listing is built in; known-plaintext template is in the manual commands) |
 | ARCHPR (dictionary / brute force / mask) | **Built in** on the "压缩包破解" tab for traditional ZipCrypto; WinZip AES / RAR / 7z still need external ARCHPR or hashcat |
-| upx | **Built in** on the "逆向分析" tab: UPX detection + one-click unpack via companion 0.9.0 calling local `upx.exe -d`; manual command fallback |
+| upx | **Built in** on the "逆向分析" tab: UPX detection + modified-UPX auto-repair + one-click unpack via companion 0.10.0 calling local `upx.exe -d`; manual command fallback |
 
 ## Usage notes
 
@@ -117,7 +127,8 @@ The optional `companion.py` bridge is **not required**. What used to need extern
 - **Limits**: 32 MB upload, 50 files per batch, recursion depth 3 (64 files), pixel cap 6M (configurable to 20M), 4M audio samples scanned, 100k packets / 8 MB per stream in PCAP. Every limit that truncates something says so in the findings — no silent cuts.
 - **Not supported**: JPEG DCT steganography (steghide/outguess/F5), archive password cracking beyond traditional ZipCrypto (WinZip AES / RAR / 7z), WebP pixel decoding (TIFF baseline is supported), GIF frame compositing (per-frame decode is supported), skewed/perspective barcodes.
 - **Archive cracker limits**: ZipCrypto only (methods 0 / 8 / 14); non-ASCII passwords are tried as UTF-8 (old local codepages such as GBK are not); ETA is based on the measured rate; local ARCHPR dictionaries are streamed line-by-line by the companion.
-- **Reverse engineering limits**: static only (samples are never executed); disassembly is a common x86/x86-64 instruction subset (unknown bytes become `db`); no decompiler / ARM / .NET / APK; xref search is a linear sweep and may misjudge data-in-code; UPX unpack needs companion 0.9.0 + local `upx.exe`, modified UPX is detected but standard `upx -d` will refuse it.
+- **Reverse engineering limits**: static only on the RE tab (samples are never executed there); disassembly is a common x86/x86-64 instruction subset (unknown bytes become `db`); no decompiler / ARM / .NET / APK; xref search is a linear sweep and may misjudge data-in-code; UPX unpack needs companion 0.10.0 + local `upx.exe`; renamed modified UPX is auto-repaired, other modifications are reported only; the checker-loop solver only covers the classic byte-table pattern.
+- **Solver limits**: auto decode / decrypt are heuristic candidates; XOR single-byte keeps candidates by printability / flag hit; repeating-key input is capped at 64 KB; OpenSSL enc covers legacy MD5/1 and PBKDF2-SHA256/10000 (AES-256-CBC; legacy also 128); raw AES-GCM/CBC/CTR still need manual parameters. JS snippets time out at 5 s and cap output at 200 KB, no DOM in the Worker; Python / file runs need companion 0.10.0 and really execute code (4 MB output cap, 60 s timeout).
 - **Web scanning needs the companion and the network**: only the Web scan tab sends traffic, and only through the companion (loopback + token). Use it on targets you are authorized to test.
 - **Crypto limits**: RSA does no Coppersmith/LLL, encrypted PEM, DSA/ECC; PRNG recovery (LCG/MT19937) and hash length extension are not implemented. Factoring attacks are iteration-capped (rho ≤ 200000, p−1 B = 10000, Fermat ≤ 100000) and report the failure explicitly when exceeded.
 
@@ -135,14 +146,16 @@ Security boundaries: loopback only, `X-MDZ-Token` on every request, CORS limited
 
 The "压缩包破解" tab shares the same companion connection for local ARCHPR dictionaries: `/api/wordlists` lists whitelisted files under `../ARCHPR` (relative to `companion.py`, or set `MDZ_ARCHPR_DIR`), and `/api/wordlist?name=<id>&limit=<n>` streams at most `limit` non-empty lines (default 600,000, max 1,000,000). Dictionaries are read at runtime and never copied into this repository.
 
-The "逆向分析" tab also uses companion 0.9.0 for UPX: the `upx` tool and `upx.unpack` action run `upx -d -o upx-unpacked.bin <file>` in a temporary directory and return the unpacked bytes. `upx.exe` is discovered via `MDZ_UPX`, PATH, the companion directory / a sibling `upx/` folder, or the local `tools/RE/upx-*/upx.exe`.
+The "逆向分析" tab also uses the companion (0.9.0+, current 0.10.0) for UPX: the `upx` tool and `upx.unpack` action run `upx -d -o upx-unpacked.bin <file>` in a temporary directory and return the unpacked bytes. `upx.exe` is discovered via `MDZ_UPX`, PATH, the companion directory / a sibling `upx/` folder, or the local `tools/RE/upx-*/upx.exe`. For repairable renamed UPX the page rewrites the magic and section names to `UPX!` / `UPX0–UPX2` before calling the companion.
+
+The Solver tab's "Run compute" uses two internal companion 0.10.0 actions (not listed in the external-tools panel): `run.python` (`fields.code`, uploaded data as the cwd input file, `stdin_b64` as stdin, run with `sys.executable -I -u snippet.py`) and `run.file` (runs the uploaded file itself via python / node / sh / cmd / PowerShell by extension). Outputs are capped at 4 MB stdout / 1 MB stderr; files created in the temp dir come back as artifacts. **These two actions really execute code / files on your machine** — the companion still binds loopback and checks the token; only run trusted local challenge files.
 
 ## Development
 
 ```bash
 python build.py            # inline src/ into the single HTML, regenerate fixtures
 python build.py --no-bg    # release build without the wallpaper image
-node tests/run.js          # 705 checks
+node tests/run.js          # 767 checks
 node tests/cdp-smoke.js    # Edge CDP smoke (needs Edge)
 ```
 
@@ -167,7 +180,8 @@ src/52-carrier.js   font / SQLite rows / Git / Java class / ELF / PE / LNK / OLE
 src/53-pdf.js       PDF structure audit
 src/55-archives.js  TAR / RAR / 7Z / bzip2 / ISO9660 / MP4
 src/56-zipcrack.js  ZipCrypto cracker: candidate spaces (dict / brute / mask), check + confirm, pseudo-encryption repair
-src/57-re.js        RE core: PE / ELF / Mach-O parsing, UPX detection, x86/x64 disassembler and xref scan
+src/57-re.js        RE core: PE / ELF / Mach-O parsing, UPX detection (incl. modified-UPX repair), x86/x64 disassembler and xref scan
+src/58-solver.js    Solver core: flag hunt, auto decode / decrypt (XOR / classical / OpenSSL enc), calc / hashes, checker-loop inversion
 src/60-scan.js      bit-plane / LSB scanning and scoring
 src/62-audio.js     WAV / MP3 / FLAC, audio LSB, Morse, DTMF, FFT
 src/64-pcap.js      pcap/pcapng, TCP reassembly, DNS/HTTP/USB/ICMP
@@ -179,7 +193,8 @@ src/80-ui.js        UI, viewer, node editor, self-test
 
 | Version | Date | Highlights |
 |---|---|---|
-| **1.6.0** | 2026-12-25 | Reverse-engineering tab: PE / ELF / Mach-O structure parsing (sections, entry, imports/exports, entropy, overlay, strings, packer/compiler fingerprints), x86/x64 subset disassembler with string/IAT/export annotations and xref scan, UPX detection + one-click unpack via companion 0.9.0 calling local `upx.exe` (auto re-load + OEP + analyzer hand-off) |
+| **1.7.0** | 2026-12-25 | Solver workbench tab: one-click flag hunt + auto decode + auto decrypt (XOR, classical, OpenSSL enc Salted__ legacy/new); run compute (JS Worker snippets, companion 0.10.0 local Python snippets and challenge files, BigInt expression / hash calculator); static checker-loop inversion; modified-UPX (renamed magic / sections like HZN) auto-repair + unpack; unpack export for IDA (current-file download, highlighted "导出脱壳文件（给 IDA）" after unpack) |
+| 1.6.0 | 2026-12-25 | Reverse-engineering tab: PE / ELF / Mach-O structure parsing (sections, entry, imports/exports, entropy, overlay, strings, packer/compiler fingerprints), x86/x64 subset disassembler with string/IAT/export annotations and xref scan, UPX detection + one-click unpack via companion 0.9.0 calling local `upx.exe` (auto re-load + OEP + analyzer hand-off) |
 | 1.5.0 | 2026-12-23 | Archive cracker tab: in-browser ZipCrypto dictionary / brute-force / mask recovery (multi-worker, progress + ETA + stop, main-thread fallback); four dictionary sources incl. local ARCHPR dictionaries via companion 0.8.0; decrypt-and-extract and re-analyze; pseudo-encryption repair; "去爆破" entry in encrypted-ZIP findings |
 | 1.4.0 | 2026-12-23 | Web scan tab: dirsearch-style directory scan (common / local dirsearch dict / custom wordlist, soft-404 filter) and TCP port scan (service + banner), run by the companion with progress and stop |
 | 1.3.0 | 2026-12-23 | Crypto toolbox: RSA attacks + PEM + multi-row (common modulus / broadcast / shared factor), classical solvers, XOR cracking; Beaufort / Autokey / Hill 3×3 |

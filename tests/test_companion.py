@@ -33,6 +33,9 @@ class CompanionUnit(unittest.TestCase):
         self.assertEqual(companion.sanitize_name("CON.png"), "_CON.png")
         self.assertEqual(companion.sanitize_name(""), "upload.bin")
         self.assertEqual(companion.sanitize_name(".."), "upload.bin")
+        long_py = companion.sanitize_name("a" * 200 + ".py")
+        self.assertTrue(long_py.endswith(".py") and len(long_py) <= 120, long_py)
+        self.assertLessEqual(len(companion.sanitize_name("x" * 200)), 120)
 
     def test_build_zsteg_extract(self):
         argv, mode, _ = companion.build_command("zsteg.extract", "a.png", {"expr": "b1,rgb,lsb,xy"})
@@ -72,7 +75,49 @@ class CompanionUnit(unittest.TestCase):
         specs = companion.action_specs()
         ids = [x["id"] for x in specs]
         self.assertEqual(len(ids), len(set(ids)))
-        self.assertEqual(len(specs), len(companion.ACTIONS))
+        public = [a for a, meta in companion.ACTIONS.items() if not meta.get("internal")]
+        self.assertEqual(len(specs), len(public))
+        self.assertNotIn("run.python", ids)
+        self.assertNotIn("run.file", ids)
+        self.assertIn("run.python", companion.ACTIONS)
+        self.assertIn("run.file", companion.ACTIONS)
+
+    def test_run_python_and_file_builtin(self):
+        code = "import sys\nprint(open('ctx.txt').read())\nprint(sys.stdin.read())\nprint(sum(range(10)))"
+        r = companion.run_action("builtin", "run.python", b"hello-ctx", "ctx.txt",
+                                 {"code": code}, fake=True, stdin_data=b"stdin-ctx")
+        self.assertEqual(r["exit"], 0, r["stderr"])
+        self.assertIn("hello-ctx", r["stdout"])
+        self.assertIn("stdin-ctx", r["stdout"])
+        self.assertIn("45", r["stdout"])
+        self.assertEqual(r["tool"], "builtin")
+        self.assertEqual(r["mode"], "text")
+        # 运行 .py 题目文件：data 是文件本体，argv[1:] 为空
+        r2 = companion.run_action("builtin", "run.file", b"import sys\nprint('argc', len(sys.argv))\n",
+                                  "demo.py", {}, fake=True)
+        self.assertEqual(r2["exit"], 0, r2["stderr"])
+        self.assertIn("argc 1", r2["stdout"])
+        # 产生的文件进产物（不把输入/脚本本身当产物）
+        r3 = companion.run_action("builtin", "run.python",
+                                  b"ignored?", "ctx.txt",
+                                  {"code": "open('out.txt','w').write('artifact-data')\nprint('done')"},
+                                  fake=True)
+        self.assertEqual(r3["exit"], 0, r3["stderr"])
+        self.assertIn("out.txt", [a["name"] for a in r3["artifacts"]])
+        self.assertNotIn("snippet.py", [a["name"] for a in r3["artifacts"]])
+        self.assertNotIn("ctx.txt", [a["name"] for a in r3["artifacts"]])
+        # 不支持的扩展名 / 缺代码 / 工具不匹配
+        with self.assertRaises(companion.CompanionError):
+            companion.run_action("builtin", "run.file", b"hi", "note.txt", {}, fake=True)
+        with self.assertRaises(companion.CompanionError):
+            companion.run_action("builtin", "run.python", b"", "x.txt", {}, fake=True)
+        with self.assertRaises(companion.CompanionError):
+            companion.run_action("upx", "run.python", b"", "x.txt", {"code": "print(1)"}, fake=True)
+        # 超时也给出 504 并清理临时目录
+        with self.assertRaises(companion.CompanionError) as cm:
+            companion.run_action("builtin", "run.python", b"", "x.txt", {"code": "import time; time.sleep(10)"},
+                                 timeout=1)
+        self.assertEqual(cm.exception.code, 504)
 
     def test_upx_command_and_resolve(self):
         argv, mode, _ = companion.build_command("upx.unpack", "/tmp/a.exe", {})
@@ -84,6 +129,21 @@ class CompanionUnit(unittest.TestCase):
             fake.write_bytes(b"x")
             with mock.patch.dict(os.environ, {"MDZ_UPX": str(fake)}):
                 self.assertEqual(companion.resolve_tool("upx")[0], str(fake))
+
+    def test_popen_oserror_is_companion_error(self):
+        with mock.patch.object(companion.subprocess, "Popen", side_effect=OSError("boom")):
+            with self.assertRaises(companion.CompanionError) as cm:
+                companion.run_action("builtin", "run.python", b"", "x.txt", {"code": "print(1)"})
+            self.assertEqual(cm.exception.code, 400)
+            self.assertIn("无法启动程序", cm.exception.message)
+
+    def test_cleanup_temp_removes_readonly_files(self):
+        td = tempfile.mkdtemp(prefix="mdz-ro-")
+        f = Path(td) / "ro.txt"
+        f.write_text("x", encoding="utf-8")
+        os.chmod(f, 0o444)
+        companion._cleanup_temp(td)
+        self.assertFalse(Path(td).exists())
 
     def test_lzma_decompress_builtin(self):
         blob = companion.lzma.compress(b"flag{lzma_builtin}", format=companion.lzma.FORMAT_ALONE)
@@ -163,6 +223,34 @@ class CompanionHTTP(unittest.TestCase):
         self.assertEqual(body["artifacts"], [])
         code, body = self.call("/api/run", self.run_payload("zsteg", "upx.unpack", data=b"x", name="c.exe"))
         self.assertEqual(code, 400)
+
+    def test_run_python_http(self):
+        payload = {
+            "tool": "builtin", "action": "run.python", "name": "ctx.txt",
+            "data_b64": base64.b64encode(b"ctx-body").decode(),
+            "fields": {"code": "import sys\nprint(open('ctx.txt').read())\nprint(sys.stdin.read())"},
+            "stdin_b64": base64.b64encode(b"stdin-body").decode(),
+        }
+        code, body = self.call("/api/run", json.dumps(payload).encode())
+        self.assertEqual(code, 200, body)
+        self.assertEqual(body["exit"], 0, body)
+        self.assertIn("ctx-body", body["stdout"])
+        self.assertIn("stdin-body", body["stdout"])
+        # stdin_b64 非法 / 缺少 code / 工具不匹配
+        bad = dict(payload, stdin_b64="!!not-base64!!")
+        code, body = self.call("/api/run", json.dumps(bad).encode())
+        self.assertEqual(code, 400)
+        bad2 = dict(payload, fields={})
+        code, body = self.call("/api/run", json.dumps(bad2).encode())
+        self.assertEqual(code, 400)
+        bad3 = dict(payload, tool="upx")
+        code, body = self.call("/api/run", json.dumps(bad3).encode())
+        self.assertEqual(code, 400)
+        # status 里的动作列表不暴露 internal 动作
+        code, st = self.call("/api/status")
+        self.assertEqual(code, 200)
+        self.assertFalse(any(a["id"].startswith("run.") for a in st["actions"]))
+        self.assertEqual(st["version"], companion.VERSION)
 
     def test_non_ascii_token_is_401(self):
         req = urllib.request.Request(

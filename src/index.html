@@ -64,6 +64,7 @@
         <button class="vtab" data-view="web">Web 扫描</button>
         <button class="vtab" data-view="crack">压缩包破解</button>
         <button class="vtab" data-view="re">逆向分析</button>
+        <button class="vtab" data-view="solver">求解台</button>
         <button class="vtab" data-view="about">版本说明</button>
       </div>
       <div class="spacer"></div>
@@ -444,7 +445,9 @@
       <div class="codecbar">
         <button class="mini" id="re-use-current" type="button">使用当前文件</button>
         <button class="mini" id="re-pick" type="button">选择可执行文件…</button>
+        <button class="mini" id="re-export" type="button" disabled title="把当前载入的文件（含脱壳产物）原样下载到本机，可直接拖进 IDA / Ghidra">导出当前文件</button>
         <input type="file" id="re-file" hidden>
+        <span class="cp-note" id="re-export-note" role="status"></span>
         <span class="cp-note" id="re-file-note" role="status">还没有载入可执行文件（PE / ELF / Mach-O）</span>
         <span class="spacer"></span>
         <span class="cp-note">只做静态分析，不运行样本</span>
@@ -460,6 +463,16 @@
         <div class="cp-note" id="re-upx-manual"></div>
       </div>
       <div class="cp-note" id="re-action-note" role="status"></div>
+      <div class="re-card" id="re-auto-card" hidden>
+        <div class="codecbar">
+          <b>静态校验循环识别</b>
+          <span class="cp-note" id="re-auto-detail"></span>
+          <span class="spacer"></span>
+          <button class="btn mini" id="re-auto-copy" type="button">复制 flag</button>
+          <button class="mini" id="re-auto-to-solver" type="button">去求解台</button>
+        </div>
+        <div class="re-summary" id="re-auto-result"></div>
+      </div>
 
       <div class="codecbar" aria-label="逆向子页">
         <button class="mini" id="re-sub-overview" type="button" aria-pressed="true">概览</button>
@@ -512,6 +525,107 @@
         </div>
         <div class="re-xrefs" id="re-xrefs" hidden></div>
         <div class="re-dis-list" id="re-dis-list"></div>
+      </div>
+    </div>
+
+    <div class="solverpane" id="pane-solver" style="display:none">
+      <div class="codecbar" aria-label="求解输入来源">
+        <button class="mini" id="solver-use-current" type="button">使用当前文件</button>
+        <button class="mini" id="solver-pick" type="button">选择文件…</button>
+        <input type="file" id="solver-file" hidden>
+        <button class="mini" id="solver-clear" type="button">清空</button>
+        <span class="cp-note" id="solver-source-note" role="status">还没有输入：粘贴文本，或从上方载入文件</span>
+        <span class="spacer"></span>
+        <label><input type="checkbox" id="solver-generic-flag" checked> 额外匹配任意 前缀{...}</label>
+      </div>
+      <textarea id="solver-input" spellcheck="false" placeholder="粘贴要查找 flag / 解码 / 解密的内容……（二进制文件用上方「使用当前文件 / 选择文件」直接处理字节）"></textarea>
+      <div class="codecbar" aria-label="求解动作">
+        <button class="btn mini primary" id="solver-run-all" type="button">一键求解</button>
+        <button class="btn mini" id="solver-run-decode" type="button">自动解码</button>
+        <button class="btn mini" id="solver-run-decrypt" type="button">自动解密</button>
+        <span class="cp-note" id="solver-status" role="status">待运行：flag 查找 + 自动解码 + 自动解密（可执行文件还会自动识别校验循环）</span>
+      </div>
+
+      <div class="solver-flags" id="solver-flags" aria-live="polite"></div>
+
+      <div class="codecbar" aria-label="求解子页">
+        <button class="mini" id="solver-sub-decode" type="button" aria-pressed="true">解码结果</button>
+        <button class="mini" id="solver-sub-decrypt" type="button" aria-pressed="false">解密结果</button>
+        <button class="mini" id="solver-sub-run" type="button" aria-pressed="false">运行计算</button>
+        <span class="spacer"></span>
+        <span class="cp-note" id="solver-sub-note">点候选可把它载入输入继续求解</span>
+      </div>
+
+      <div class="solver-view" id="solver-view-decode">
+        <div class="cp-note" id="solver-decode-note" role="status"></div>
+        <div class="codec-results" id="solver-decode-results"></div>
+      </div>
+
+      <div class="solver-view" id="solver-view-decrypt" hidden>
+        <div class="codecbar">
+          <label>口令字典（每行一个，用于 OpenSSL enc；留空用 内置弱口令 + 分析线索）</label>
+        </div>
+        <textarea id="solver-dict" rows="2" spellcheck="false" placeholder="可选：粘贴口令字典；AES / OpenSSL enc 会自动尝试 分析线索 → 字典 → 内置弱口令（前 1000 个）"></textarea>
+        <div class="cp-note" id="solver-decrypt-note" role="status"></div>
+        <div class="codec-results" id="solver-decrypt-results"></div>
+      </div>
+
+      <div class="solver-view" id="solver-view-run" hidden>
+        <div class="codecbar">
+          <label>方式
+            <select id="solver-run-mode">
+              <option value="js">运行 JS 片段（离线）</option>
+              <option value="python">运行 Python 片段（companion）</option>
+              <option value="file">运行题目文件（companion）</option>
+              <option value="calc">算式 / 哈希</option>
+            </select>
+          </label>
+          <span class="cp-note" id="solver-run-hint"></span>
+        </div>
+
+        <div class="solver-run-pane" id="solver-run-code-pane">
+          <textarea id="solver-code" rows="6" spellcheck="false" placeholder="console.log('flag{...}')"></textarea>
+          <div class="codecbar">
+            <button class="btn mini primary" id="solver-code-run" type="button">运行</button>
+            <span class="cp-note" id="solver-code-note" role="status"></span>
+          </div>
+        </div>
+
+        <div class="solver-run-pane" id="solver-run-file-pane" hidden>
+          <div class="codecbar">
+            <button class="mini" id="solver-runfile-pick" type="button">选择文件…</button>
+            <input type="file" id="solver-runfile" hidden>
+            <button class="mini" id="solver-runfile-current" type="button">用当前分析文件</button>
+            <button class="btn mini primary" id="solver-runfile-run" type="button" disabled>在本机运行（有风险）</button>
+            <span class="cp-note" id="solver-runfile-note" role="status"></span>
+          </div>
+          <div class="cp-note">⚠ 会用 companion 调本机解释器 / 直接执行该文件（.py / .js / .sh / .bat / .cmd / .exe / .ps1）；只运行你信任的本地赛题文件。输出上限 4MB，超时按 companion 设置。</div>
+        </div>
+
+        <div class="solver-run-pane" id="solver-run-calc-pane" hidden>
+          <div class="codecbar">
+            <label>表达式 <input id="solver-calc-expr" type="text" spellcheck="false" autocomplete="off" placeholder="如 2**100、0x666c61677b...、pow(3, 1000, 97)"></label>
+            <button class="btn mini" id="solver-calc-run" type="button">求值</button>
+            <span class="cp-note" id="solver-calc-note" role="status"></span>
+          </div>
+          <div class="codec-results" id="solver-calc-results"></div>
+          <div class="codecbar">
+            <label>哈希输入 <input id="solver-hash-input" type="text" spellcheck="false" autocomplete="off" placeholder="留空则用上方求解输入"></label>
+            <button class="btn mini" id="solver-hash-run" type="button">计算哈希</button>
+            <button class="btn mini" id="solver-hash-current-file" type="button">用当前文件</button>
+            <span class="cp-note" id="solver-hash-note" role="status"></span>
+          </div>
+          <div class="codec-results" id="solver-hash-results"></div>
+        </div>
+
+        <div class="codecbar"><b>运行输出</b><span class="cp-note" id="solver-output-note" role="status"></span></div>
+        <pre class="solver-output" id="solver-output" hidden></pre>
+        <div class="codecbar" id="solver-output-actions" hidden>
+          <button class="mini" id="solver-output-to-input" type="button">输出作为新输入</button>
+          <button class="mini" id="solver-output-copy" type="button">复制输出</button>
+          <button class="mini" id="solver-output-redo" type="button">对输出重新一键求解</button>
+        </div>
+        <div class="solver-artifacts" id="solver-output-arts"></div>
       </div>
     </div>
 

@@ -499,3 +499,40 @@ node tests/cdp-smoke.js
 - `0F B1 cmpxchg` / `0F C1 xadd` 没覆盖会让 `lock cmpxchg` 处线性反汇编错位 3 字节（靠巧合才重新对齐）；补上后全 `.text` 仅 1 个 `db`。
 - MinGW 长节名 `/4` 要读 COFF 符号表后面的字符串表；PE overlay 计算要把符号表 + 字符串表算进有效区，否则真 exe 会把调试符号误报成 overlay。
 - CDP 上传新文件后若只等 `#status` 以「完成：」开头，会在 `loadFiles` 刚替换 `#fileinfo`、旧 `#status` 尚未清掉时抢跑点到旧按钮 → 上传前先清空 `#status` 并同时等结果内容。
+
+## v1.7.0 求解台 + 静态自动化（2026-12-25）
+
+| 项目 | 实现 | 验证 |
+|---|---|---|
+| 求解台输入 / flag 汇总 | 新顶层「求解台」：当前文件 / 选择文件（≤64MB）/ 粘贴文本；二进制按字节处理；`solverFlagFind`（侧栏模板 + 可选任意前缀，正文仅可打印 ASCII、长度 ≥4、字母数字 ≥70%）+ `solverTextVariants`（文本 / 原始字节 / UTF-16LE / 逆序）→ flag 汇总带来源、一键复制 | Node：flag 搜索命中 `flag{...}` 与 `DASCTF{...}`（通用）；逆序字节视图；CDP：base64 一键求解出 `flag{solver_cdp}` 且来源显示「解码」 |
+| 自动解码 | `solverAutoDecode` 复用 `MDZ.bruteDecode`；二进制先提取可读串（前 8MB，文本 64KB 上限）；Worker `solver-decode` + 主线程回退 | Node：base64 片段命中 `flag{decode_chain_ok}`；CDP：解码候选列表 + 点击载入输入 |
+| 自动解密：XOR / 古典 | `solverDecryptSync`（Worker `solver-decrypt`）：字节候选（文件 / UTF-8 / Hex / Base64）→ XOR 单字节 / 重复密钥；凯撒 / 仿射 / 栅栏 / 维吉尼亚 / 单表替换；XOR 过滤要求主模板 flag、score≥110 且可读率≥0.85、或疑似 flag 且可读率≥0.95 | Node：XOR 单字节命中 `flag{xor_solver_ok}`；重复密钥（ICE，英文段）命中 `flag{repeat_xor_solver_ok}`；凯撒命中 `flag{caesar_solver_ok}`；CDP：Hex XOR 命中 `flag{xor_cdp_ok}`、凯撒命中 `flag{caesar_cdp_ok}` |
+| 自动解密：OpenSSL enc | `solverAesDecrypt`：原始字节 / Hex / Base64 里找 `Salted__`（含嵌入偏移）；旧版 EVP_BytesToKey(MD5,1) AES-256/128-CBC + 新版 PBKDF2-SHA256/10000 AES-256-CBC；口令 = 分析线索 → 字典 → 内置弱口令（去重前 1000）；进度回调；flag 命中即停 | Node：`solver_aes.bin` fixture（123456）命中 `flag{aes_openssl_cdp}`；错口令不误报；非 Salted__ 不尝试；旧版 MD5 手工构造密文命中 `flag{legacy_openssl_ok}`；Base64 文本输入命中；CDP：fixture → OpenSSL enc 候选 + flag 汇总 |
+| 运行计算：JS | 独立 Worker（5s 超时 terminate；输出 4000 行 / 200KB 上限）；`console.log/print`、`input`、`bytes`、`name`；同步 `eval` 取完成值，SyntaxError 回退 AsyncFunction（支持顶层 await / return） | CDP：`console.log('flag{js_run_cdp}'); 6*7` → 输出 `=> 42`、flag 汇总 + 「运行输出」来源；输出作为新输入后一键重跑仍找到 flag |
+| 运行计算：Python / 题目文件（companion 0.10.0） | `run.python`（`fields.code` + 上传输入文件 + `stdin_b64`；`python -I -u snippet.py`）与 `run.file`（.py/.js/.sh/.bat/.cmd/.exe/.ps1 分发）；internal 动作不出现在外部工具面板 | Python：单元 `run.python`/`run.file`、stdin、产物、超时 504、不支持扩展名、工具不匹配；HTTP 往返 + 非法 stdin/缺 code/工具不匹配 400；CDP 桩调用校验 payload；真 E2E 实跑 `open('test01.exe')` 打印 `read 54528 b'MZ'`；真 .py 题目文件输出 `flag{run_file_e2e}` |
+| 算式 / 哈希 | `solverCalc` BigInt 递归下降（`+ - * / % ** << >> & | ^ ~`、`pow(a,b[,m])`、`gcd/mod/abs/min/max`、`pow(a,-1,m)`、1e6 bit 上限、进制 + 可读 ASCII + 自动搜 flag）；`solverHashes`（自实现 MD5 + SHA-1/256 + WebCrypto SHA-512） | Node：`2**100`、`0xff+0b1010+0o17=280`、hex→`flag{calc}`、`pow(3,1000,97)=36`、`pow(3,-1,7)=5`、`gcd/mod/优先级/-2**2`、除零/超大拒绝；MD5 三向量；CDP：hex 求值 → ASCII `flag{calc_cdp}`；哈希 abc 四行 |
+| 静态校验循环反推 | `solverCheckLoop`：线性反汇编可执行节，识别 RIP 相对表基址 + 索引读 + 输入字节 load + 变换（±/xor imm、重复密钥 xor）+ 循环上限（`cmp [rbp-X], imm` + `add [rbp-X],1`），反推并用 flag 模板校验；表长 > 循环上限时尝试向后 1–4 项补齐 | Node：`solver_check.exe` fixture → `flag{auto_loop_ok}`、`(x + 0x15)`；把上限改小 1 → `usedCount=18` 且 note 提示补齐；非可执行不误报；CDP：fixture → 卡片显示 `0x140002140` / `+0x15` / `校验循环 1`；逆向页自动卡片 → 「去求解台」联动 |
+| 魔改 UPX 检测 / 修复 | `detectUpx` 增加（仅 PE）版本串后的改名魔数 `[\d.\d\0][A-Za-z0-9_]{3}!` 与同前缀改名节名（HZN0–2）；`repairUpx` 改回 `UPX!` / `UPX0–UPX2` 并验证标准；UI 按钮「修复 UPX 头并脱壳」 | Node：`re_pe_hzn.exe` 检测 `HZN!` / `HZN0–2` / repairable，修复后字节与 `re_pe_upx.exe` 完全一致；标准 UPX 拒绝修复；CDP：标题/按钮/换 HZN 后发送字节含 `5.00\0UPX!` 与 `UPX0/1` 且不含 `HZN!`；真 E2E 解 `静态HomeWork2.exe` 得 OEP 0x4014e0 |
+| 脱壳导出（给 IDA） | 逆向页工具栏新增 `#re-export`「导出当前文件」（有字节即启用，`reName` 经 `dl()` 原样下载；无扩展名 PE/ELF/Mach-O 补 `.exe/.elf/.macho`）；脱壳成功后 `reLoad(out, outName, {unpacked:true})` 将按钮变为高亮「导出脱壳文件（给 IDA）」，`#re-export-note` 显示已导出文件名与大小；脱壳结果 note 追加导出提示且导出不改写它 | CDP：脱壳前按钮可用、标签「导出当前文件」，点击下载字节 == `re_pe.exe`；脱壳后标签/primary/note 正确，点击下载名 `unpacked-re_pe_upx.exe` 且字节 == 解壳产物；真 E2E：`Browser.setDownloadBehavior` 真下载 `unpacked-静态HomeWork1.exe`（sha256 `a1a7030a…` == test01.exe）与 `unpacked-静态HomeWork2.exe`（sha256 `7cfdba55…`） |
+| 学校静态分析（验收目标） | `.scratch/school-e2e.js` 真 companion 0.10.0 + 本机 upx 5.0.0 + Edge；`Z:\laragon\ctf\challenges\school\re\静态分析` | 静态HomeWork1.exe（自 `.rar` 解出，脱壳后与 `test01.exe` 同 sha256）→ UPX 5.00 脱壳 OEP 0x1400013f0 → 校验循环 `(x + 0x15)` @0x140003000（循环 32 项，表 33 项补齐 `}`）→ `flag{W3lc0m3_tO_ReVer$e_3ng1neeR}`；test01.exe 同 flag；静态HomeWork2.exe → `HZN!`/`HZN0–2` 自动修复 → upx -d OEP 0x4014e0 → 校验循环 `((x - 0x6) ^ key[i%11])` @0x403020，33 项，key `Th1$_iS_K3y` → `flag{WReVer$e_3ng1neeR_1$_S0_FUn}`；求解台一键求解 test01：找到 1 个 flag · 解码 40 条 · 解密 0 条 · 校验循环 1 个（~0.2s）；真 Python 片段 `read 54528 b'MZ'`；真 .py 题目文件 `flag{run_file_e2e}` |
+
+回归：`node tests/run.js` **767/767**（148 fixture）；`python -m unittest tests.test_companion` **42/42**；浏览器自检 **189/0**；`node tests/cdp-smoke.js` PASS（含求解台全流程、魔改 UPX 修复、校验循环自动卡片、JS/Python/文件运行、算式哈希、脱壳导出）；`node tests/companion-smoke.js` PASS（7 工具 / 12 动作）；真链路 `.scratch/school-e2e.js` PASS（含真实浏览器下载导出文件 sha256 校验）。
+
+踩坑记录：
+- 通用 flag 前缀正则在二进制上会刷屏：初始 `[^{}\r\n]{1,200}` + XOR 候选只要命中疑似 flag 就保留，导致 test01.exe 求解台显示「找到 156 个 flag」→ 收紧为可打印 ASCII 正文（无空格/控制/高位字节）、前缀 ≥3、正文 ≥4、字母数字 ≥70%，并要求 XOR 候选主模板命中或高可打印率 / 高 score；test01 回到 1 个 flag。
+- 直接 `eval` 里不能写 `await`（SyntaxError）；JS 片段改用同步 `new Function(... 'return eval(code)')` 取最后表达式完成值，SyntaxError 时回退 `AsyncFunction` 包 async 箭头支持顶层 `await` / `return`（此时取不到完成值，靠 print/log 输出）。
+- `run.python` 把输入文件按原文件名写入 cwd；若输入恰叫 `snippet.py` 会覆盖代码 → 自动改写成 `input.bin`。
+- 魔改 UPX 修复后 `reLoad` 会重置卡片并立刻用解壳产物重跑自动校验循环；`repairUpx` 必须复制字节（`new Uint8Array(b.length)`），不能改输入。
+- 学校样本 `静态HomeWork1.exe` 不在解压后的文件夹里（只剩 IDA 数据库），从同目录 `静态分析.rar` 用 Windows 自带 bsdtar 解到 `.scratch/school-static/`；解壳后 sha256 与 `test01.exe` 完全一致。
+
+
+### v1.7.0 对抗审查与加固（2026-12-25）
+
+3 路只读审查（核心 / UI / 安全，Workflow 6 agents，41 条原始发现）→ 逐条对抗复核确认 12 条，已全部处理：
+
+- 核心：长文本自动解码改为「前 4KB + 片段」并把高代价解码器挡在 4KB 之外（原 64KB O(n²) 会超 30s）；长 token（>4KB Base64/Hex）走线性解码；flag 前缀加词边界 / 长前缀判定，`NSSCTF{x_y_z_w}` 不再被截成 `CTF{...}`、`yourflag{...}` 与 `AAAA…flag{...}` 仍保留精确 `flag{...}`；XOR 重复密钥新增「可打印约束枚举 + 已知前缀 crib 猜测（英文频率选列 + 英文评分选候选）」，覆盖 KEY1/ABCDEF/KEYLONG9/ICE 等短 flag 密文；OpenSSL enc 支持内嵌位置、尾部 1–4 块截断、折行 Base64/Hex 与带标签文本；校验循环支持 `idiv`、qword 计数器、环上限大于/小于实际 flag 长度；`pow` 模幂加「指数位数×模数位数」上限；解析器嵌套深度 ≤120。
+- UI：求解台输入变化递增 `runGen`，一键求解、JS/Python/文件运行、UPX 脱壳在 await 后校验代际，旧输入结果不会覆盖新 UI；运行失败清空旧输出/产物/flags；calc/hash 共用 copyStore 改为只追加；Python / 文件运行 stdin 传输入字节（>4MB 跳过并提示；与运行文件相同则不传）；`addFlag` 来源标签上限 200；`generic` 开关贯穿 worker / 回退 / AES；busy 时全部运行按钮禁用并给反馈。
+- 安全 / companion：`_run_limited` Popen 失败转 CompanionError、POSIX 记住进程组杀孙进程（Windows 限制已在文档说明）；`_cleanup_temp` 处理只读文件；`sanitize_name` 保留扩展名；companionRun 超时放到 600s 与 `--timeout` 可调一致。
+- 回归：`node tests/run.js` **767/767**（148 fixture）；`python -m unittest tests.test_companion` **42/42**；浏览器自检 **189/0**；`node tests/cdp-smoke.js` PASS（新增 generic 开关、JS 运行期 SyntaxError 只执行一次、run.python stdin、run.file 同文件不传 stdin、折行 AES 等断言）；`node tests/companion-smoke.js` PASS；`.scratch/school-e2e.js` PASS。
+
+构建产物（2026-12-25 最终，含脱壳导出）：`misc-dashouzi.html` **1,983,411 字节**，sha256 `0352ab68cde179e49f18fc4a9a583cf01cd231fb7744015c81001168d3955db5`（无壁纸发布构建）；本地壁纸版 `misc-dashouzi-atri.html` 2,412,575 字节，sha256 `d35a957f7310daf4ba4fcfe191acef9935c0f616330ec46fd2bf030676d00e65`（只留本地，gitignore）。
