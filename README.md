@@ -214,6 +214,11 @@ src/80-ui.js        UI, viewer, node editor, self-test
 
 The in-app **版本说明 (version notes)** page carries the full per-release changelog.
 
+## Contributors
+
+- [Cola-Ca0](https://github.com/Cola-Ca0) — author and maintainer
+- [YMs0ra](https://github.com/YMs0ra) — PR #1: ZIP mask placeholder type selectors, `?h` / `?H` hex charsets and the faster ZipCrypto key schedule (v1.7.1)
+
 ## Credits
 
 - Bit-plane brute force inspired by [zsteg](https://github.com/zed-0xff/zsteg); this tool puts structural auditing and pixel scanning in one pipeline.

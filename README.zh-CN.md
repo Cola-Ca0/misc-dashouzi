@@ -403,6 +403,11 @@ v0.5.0（2026-10-27）— 相邻载体：WAV PCM/LSB/波形/频谱/Morse、MP3 I
 v0.4.0（2026-10-27）— 外部工具编排：可选本地 companion（zsteg/binwalk/exiftool/steghide/bkcrack），token + 回环地址 + 动作白名单。
 v0.3.0（2026-10-27）— 分析与交互：批量分析、递归树、双图对比、位平面缩放平移与像素读数、报告模板。
 
+## 贡献者
+
+- [Cola-Ca0](https://github.com/Cola-Ca0) — 作者与维护者
+- [YMs0ra](https://github.com/YMs0ra) — PR #1：ZIP 掩码占位符类型选择器、`?h` / `?H` 十六进制字符集与更快的 ZipCrypto 密钥递推（v1.7.1）
+
 ## 许可证
 
 MIT
