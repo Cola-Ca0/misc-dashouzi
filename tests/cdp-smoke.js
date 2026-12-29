@@ -1124,11 +1124,23 @@ function zeroBmp() {
     await ev(`(() => {
       document.querySelector('#crack-mode-mask').click();
       const mi = document.querySelector('#crack-mask-input');
-      mi.value = '?d?d?d?d'; mi.dispatchEvent(new Event('input'));
+      mi.value = '????'; mi.dispatchEvent(new Event('input'));
     })()`);
     if (!await waitFor(`document.querySelector('#crack-mask-note').textContent.includes('10,000')`)) {
       throw new Error('掩码预计候选数异常：' + await ev(`document.querySelector('#crack-mask-note').textContent`));
     }
+    const maskUi = await ev(`(() => {
+      const sels = Array.from(document.querySelectorAll('#crack-mask-type-list select'));
+      if (sels.length !== 4) return { n: sels.length };
+      const all = document.querySelector('#crack-mask-type-all');
+      all.value = 'h'; all.dispatchEvent(new Event('change'));
+      return { n: sels.length, vals: Array.from(document.querySelectorAll('#crack-mask-type-list select')).map(s => s.value),
+        note: document.querySelector('#crack-mask-note').textContent };
+    })()`);
+    if (maskUi.n !== 4 || maskUi.vals.some(v => v !== 'h') || !maskUi.note.includes('65,536')) {
+      throw new Error('掩码占位符类型下拉异常：' + JSON.stringify(maskUi));
+    }
+    extra.crackMaskUi = maskUi;
     await ev(`document.querySelector('#crack-run').click()`);
     if (!await waitFor(`document.querySelector('#crack-results [data-crack-pw]') && document.querySelector('#crack-results [data-crack-pw]').textContent === '1234'`, 20000)) {
       throw new Error('掩码爆破未找到 1234：' + await ev(`document.querySelector('#crack-status').textContent + ' / ' + document.querySelector('#crack-results').textContent`));

@@ -421,13 +421,19 @@
 
       <div class="codec-mode crack-mode" id="crack-mask" hidden>
         <div class="codecbar">
-          <label>掩码 <input id="crack-mask-input" type="text" spellcheck="false" autocomplete="off" placeholder="例如 ?d?d?d?d 或 flag?l?d"></label>
+          <label>掩码 <input id="crack-mask-input" type="text" spellcheck="false" autocomplete="off" placeholder="例如 ???? 或 flag{????}（? 的类型在下方选）"></label>
           <label>?1 <input id="crack-mask-c1" type="text" spellcheck="false" autocomplete="off" placeholder="自定义字符集"></label>
-          <label>?2 <input id="crack-mask-c2" type="text" spellcheck="false" autocomplete="off"></label>
-          <label>?3 <input id="crack-mask-c3" type="text" spellcheck="false" autocomplete="off"></label>
-          <label>?4 <input id="crack-mask-c4" type="text" spellcheck="false" autocomplete="off"></label>
+          <label>?2 <input id="crack-mask-c2" type="text" spellcheck="false" autocomplete="off" placeholder="自定义字符集"></label>
+          <label>?3 <input id="crack-mask-c3" type="text" spellcheck="false" autocomplete="off" placeholder="自定义字符集"></label>
+          <label>?4 <input id="crack-mask-c4" type="text" spellcheck="false" autocomplete="off" placeholder="自定义字符集"></label>
         </div>
-        <div class="cp-note">?d 数字 · ?l 小写 · ?u 大写 · ?s 符号（不含空格）· ?a 全部可打印 ASCII（含空格）· ?1–?4 自定义 · ?? 表示字面 ? · 其余字符按字面量</div>
+        <div class="codecbar" id="crack-mask-types" hidden>
+          <span class="cp-note">占位符类型（从左到右，#1 对应第 1 个 ?）</span>
+          <label>全部设为 <select id="crack-mask-type-all"></select></label>
+          <span class="cp-note" id="crack-mask-types-note"></span>
+        </div>
+        <div class="codecbar" id="crack-mask-type-list" hidden></div>
+        <div class="cp-note">? 是占位符，类型在下方逐个选择（???? = 4 个占位符）；也可写显式类型 ?d ?l ?u ?s ?a ?h ?H ?1–?4；字面 ? 写成 \?，反斜杠转义下一个字符（\\ 表示 \）；其余字符按字面量</div>
         <div class="cp-note" id="crack-mask-note" role="status"></div>
       </div>
 

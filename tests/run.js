@@ -1306,6 +1306,53 @@ console.log('\n== ZIP 口令破解 ==');
   const rMask = M.zipCrackRange(prep, spMask, 0, spMask.count);
   check('mask ?d?d?d?d 命中 1234', rMask.found === '1234' && rMask.checked === 1235, JSON.stringify(rMask));
 
+  {
+    const lh = M.zipCrackCompileSpace({ kind: 'mask', mask: '?h' });
+    const uh = M.zipCrackCompileSpace({ kind: 'mask', mask: '?H' });
+    check('掩码 ?h 是小写十六进制', lh.ok && lh.count === 16 && lh.variants[0].positions[0].chars.join('') === '0123456789abcdef');
+    check('掩码 ?H 是大写十六进制', uh.ok && uh.count === 16 && uh.variants[0].positions[0].chars.join('') === '0123456789ABCDEF');
+    check('掩码 ?h?H 混合计数 256', M.zipCrackCompileSpace({ kind: 'mask', mask: '?h?H' }).count === 256);
+    const spHex = M.zipCrackCompileSpace({ kind: 'mask', mask: '?h?h?h?h' });
+    const rHex = M.zipCrackRange(prep, spHex, 0, spHex.count);
+    check('掩码 ?h?h?h?h 按序命中 1234', rHex.found === '1234' && rHex.checked === 4661, JSON.stringify(rHex));
+    check('掩码自定义字符集按字节去重', M.zipCrackCompileSpace({ kind: 'mask', mask: '?1?1', custom: { 1: 'aa1' } }).count === 4);
+    const spMb = M.zipCrackCompileSpace({ kind: 'mask', mask: '?1?1?1?1', custom: { 1: '01234中' } });
+    const rMb = M.zipCrackRange(prep, spMb, 0, spMb.count);
+    check('掩码含多字节字符时按序命中 1234', spMb.count === 1296 && rMb.found === '1234' && rMb.checked === 311, JSON.stringify({ c: spMb.count, r: rMb }));
+
+    const spBare = M.zipCrackCompileSpace({ kind: 'mask', mask: '????' });
+    check('掩码 ???? 默认 4 位数字（10000）', spBare.ok && spBare.count === 10000 && spBare.bareCount === 4);
+    const spMix = M.zipCrackCompileSpace({ kind: 'mask', mask: '????', bareTypes: ['u', 'l', 'd', 's'] });
+    check('掩码 ???? 逐位选择类型（26×26×10×32）', spMix.ok && spMix.count === 216320, spMix.error || String(spMix.count));
+    const spBareHex = M.zipCrackCompileSpace({ kind: 'mask', mask: '????', bareTypes: ['h', 'h', 'h', 'h'] });
+    const rBareHex = M.zipCrackRange(prep, spBareHex, 0, spBareHex.count);
+    check('掩码 ???? + h 类型命中 1234', rBareHex.found === '1234' && rBareHex.checked === 4661, JSON.stringify(rBareHex));
+    const spBareMb = M.zipCrackCompileSpace({ kind: 'mask', mask: '????', bareTypes: ['1', '1', '1', '1'], custom: { 1: '01234中' } });
+    const rBareMb = M.zipCrackRange(prep, spBareMb, 0, spBareMb.count);
+    check('掩码 ???? 选择多字节自定义集命中 1234', spBareMb.count === 1296 && rBareMb.found === '1234' && rBareMb.checked === 311, JSON.stringify({ c: spBareMb.count, r: rBareMb }));
+    const spBareLit = M.zipCrackCompileSpace({ kind: 'mask', mask: '????a' });
+    check('掩码 ???? 后可直接跟字面量', spBareLit.ok && spBareLit.count === 10000 && spBareLit.variants[0].positions.length === 5 && spBareLit.variants[0].positions[4].chars[0] === 'a');
+    check('掩码 ?? 是两个裸占位符', M.zipCrackCompileSpace({ kind: 'mask', mask: '??' }).count === 100);
+    check('掩码 \\? 是字面问号（不产生可变位）', /可变位置/.test(M.zipCrackCompileSpace({ kind: 'mask', mask: '\\?' }).error || ''));
+    check('掩码显式 ?d 仍可用', M.zipCrackCompileSpace({ kind: 'mask', mask: '?d' }).count === 10);
+    check('掩码 ?q 解析为占位符 + 字面 q', (() => {
+      const sp = M.zipCrackCompileSpace({ kind: 'mask', mask: '?q' });
+      return sp.ok && sp.count === 10 && sp.variants[0].positions.length === 2 && sp.variants[0].positions[1].chars[0] === 'q';
+    })());
+    check('掩码 ?\\d 为占位符 + 字面 d', (() => {
+      const sp = M.zipCrackCompileSpace({ kind: 'mask', mask: '?\\d' });
+      return sp.ok && sp.count === 10 && sp.variants[0].positions.length === 2 && sp.variants[0].positions[1].chars[0] === 'd';
+    })());
+    check('掩码占位符可选字面类型 lit', (() => {
+      const sp = M.zipCrackCompileSpace({ kind: 'mask', mask: '??', bareTypes: ['lit', 'd'] });
+      return sp.ok && sp.count === 10 && sp.variants[0].positions[0].chars[0] === '?';
+    })());
+    check('maskBareCount 计数', M.maskBareCount('????') === 4 && M.maskBareCount('?d?l') === 0 && M.maskBareCount('?q') === 1);
+    check('掩码错误带字符位置（未定义 ?2）', /^掩码第 1 个字符：掩码符号 \?2，未定义字符集/.test(M.zipCrackCompileSpace({ kind: 'mask', mask: '?2' }).error || ''));
+    check('掩码裸占位符自定义集未定义报错', /^掩码第 1 个字符：占位符 #1 选择了 \?1，未定义字符集/.test(M.zipCrackCompileSpace({ kind: 'mask', mask: '?', bareTypes: ['1'] }).error || ''));
+    check('掩码裸占位符类型无效报错', /占位符 #1 选择了 \?x 无效/.test(M.zipCrackCompileSpace({ kind: 'mask', mask: '?', bareTypes: ['x'] }).error || ''));
+  }
+
   const prepD = M.zipCrackPrepare(zd, 0);
   const spDict = M.zipCrackCompileSpace({ kind: 'dict', words: ['nope', 'ctf2026', 'also-nope'] });
   const rDict = M.zipCrackRange(prepD, spDict, 0, spDict.count);
@@ -1330,9 +1377,8 @@ console.log('\n== ZIP 口令破解 ==');
     check('区间越界返回空结果', empty.found === null && empty.checked === 0);
   }
 
-  check('掩码 ?? 转义与自定义 ?1', M.zipCrackCompileSpace({ kind: 'mask', mask: '??a?1', custom: { 1: 'xyz' } }).count === 3);
+  check('掩码 \\? 转义与自定义 ?1', M.zipCrackCompileSpace({ kind: 'mask', mask: '\\?a?1', custom: { 1: 'xyz' } }).count === 3);
   check('掩码自定义 ?2 未定义报错', /未定义/.test(M.zipCrackCompileSpace({ kind: 'mask', mask: '?2' }).error || ''));
-  check('掩码未知符号报错', /未知掩码符号/.test(M.zipCrackCompileSpace({ kind: 'mask', mask: '?q' }).error || ''));
   check('掩码无可变位置报错', /可变位置/.test(M.zipCrackCompileSpace({ kind: 'mask', mask: 'flag' }).error || ''));
   check('掩码 ?a 是 95 个可打印 ASCII', M.zipCrackCompileSpace({ kind: 'mask', mask: '?a' }).count === 95);
   check('掩码 ?s 不含字母数字和空格', (() => {
