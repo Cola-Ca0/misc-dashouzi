@@ -23,47 +23,49 @@
 
   // ---------- ZipCrypto（传统 PKWARE 加密） ----------
   const ZIPCRYPT_HEADER = 12;
+  // 热循环直接查 CRC 表（与 crc32Byte 同一张表），省去每字节两次函数调用
+  const CRC_T = MDZ.crc32Table;
 
   // 单口令快速校验：喂口令 → 解 12 字节头 → 看最后一字节是否等于 checkByte
   function zipCryptCheck(header, checkByte, pwdBytes) {
-    const crcByte = MDZ.crc32Byte;
     let k0 = 0x12345678, k1 = 0x23456789, k2 = 0x34567890;
     for (let i = 0; i < pwdBytes.length; i++) {
       const c = pwdBytes[i];
-      k0 = crcByte(k0, c);
-      k1 = (Math.imul((k1 + (k0 & 0xFF)) >>> 0, 134775813) + 1) >>> 0;
-      k2 = crcByte(k2, k1 >>> 24);
+      k0 = CRC_T[(k0 ^ c) & 0xFF] ^ (k0 >>> 8);
+      k1 = Math.imul(k1 + (k0 & 0xFF), 134775813) + 1;
+      k2 = CRC_T[(k2 ^ (k1 >>> 24)) & 0xFF] ^ (k2 >>> 8);
     }
     let last = -1;
     for (let i = 0; i < ZIPCRYPT_HEADER; i++) {
       const temp = k2 | 2;
       const p = header[i] ^ ((Math.imul(temp, temp ^ 1) >>> 8) & 0xFF);
       last = p;
-      k0 = crcByte(k0, p);
-      k1 = (Math.imul((k1 + (k0 & 0xFF)) >>> 0, 134775813) + 1) >>> 0;
-      k2 = crcByte(k2, k1 >>> 24);
+      if (i + 1 < ZIPCRYPT_HEADER) {
+        k0 = CRC_T[(k0 ^ p) & 0xFF] ^ (k0 >>> 8);
+        k1 = Math.imul(k1 + (k0 & 0xFF), 134775813) + 1;
+        k2 = CRC_T[(k2 ^ (k1 >>> 24)) & 0xFF] ^ (k2 >>> 8);
+      }
     }
     return last === checkByte;
   }
 
   // 解密整段条目密文（含 12 字节头），返回去掉头之后的压缩数据
   function zipCryptDecryptRaw(enc, pwdBytes) {
-    const crcByte = MDZ.crc32Byte;
     let k0 = 0x12345678, k1 = 0x23456789, k2 = 0x34567890;
     for (let i = 0; i < pwdBytes.length; i++) {
       const c = pwdBytes[i];
-      k0 = crcByte(k0, c);
-      k1 = (Math.imul((k1 + (k0 & 0xFF)) >>> 0, 134775813) + 1) >>> 0;
-      k2 = crcByte(k2, k1 >>> 24);
+      k0 = CRC_T[(k0 ^ c) & 0xFF] ^ (k0 >>> 8);
+      k1 = Math.imul(k1 + (k0 & 0xFF), 134775813) + 1;
+      k2 = CRC_T[(k2 ^ (k1 >>> 24)) & 0xFF] ^ (k2 >>> 8);
     }
     const n = enc.length;
     const out = new Uint8Array(Math.max(0, n - ZIPCRYPT_HEADER));
     for (let i = 0; i < n; i++) {
       const temp = k2 | 2;
       const p = enc[i] ^ ((Math.imul(temp, temp ^ 1) >>> 8) & 0xFF);
-      k0 = crcByte(k0, p);
-      k1 = (Math.imul((k1 + (k0 & 0xFF)) >>> 0, 134775813) + 1) >>> 0;
-      k2 = crcByte(k2, k1 >>> 24);
+      k0 = CRC_T[(k0 ^ p) & 0xFF] ^ (k0 >>> 8);
+      k1 = Math.imul(k1 + (k0 & 0xFF), 134775813) + 1;
+      k2 = CRC_T[(k2 ^ (k1 >>> 24)) & 0xFF] ^ (k2 >>> 8);
       if (i >= ZIPCRYPT_HEADER) out[i - ZIPCRYPT_HEADER] = p;
     }
     return out;
@@ -241,64 +243,142 @@
       l: 'abcdefghijklmnopqrstuvwxyz'.split(''),
       u: 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'.split(''),
       s: special,
-      a: all
+      a: all,
+      h: '0123456789abcdef'.split(''),
+      H: '0123456789ABCDEF'.split('')
     };
   })();
 
   function compileCharSet(chars) {
-    const uniq = [], seen = new Set();
+    const uniq = [], bytes = [], seen = new Set();
+    let ascii = true;
     for (const ch of chars || []) {
-      if (!ch || seen.has(ch)) continue;
-      seen.add(ch);
+      if (!ch) continue;
+      const b = utf8Bytes(ch);
+      // 按 UTF-8 字节去重：字符去重之外，再合并编码结果相同的替换字符
+      const key = b.length === 1 ? String(b[0]) : b.length + ':' + Array.prototype.join.call(b, '.');
+      if (seen.has(key)) continue;
+      seen.add(key);
       uniq.push(ch);
+      bytes.push(b);
+      if (b.length !== 1) ascii = false;
     }
-    return { chars: uniq, bytes: uniq.map(ch => utf8Bytes(ch)) };
+    let codes = null;
+    if (ascii) {
+      codes = new Uint8Array(uniq.length);
+      for (let i = 0; i < bytes.length; i++) codes[i] = bytes[i][0];
+    }
+    return { chars: uniq, bytes, ascii, codes };
   }
 
-  function parseMask(mask, custom) {
-    const s = String(mask == null ? '' : mask);
-    if (!s.length) return { ok: false, error: '掩码为空' };
-    const cps = Array.from(s);
-    const cust = custom && typeof custom === 'object' ? custom : {};
-    const positions = [];
-    let variable = 0;
+  function isMaskTypeChar(t) {
+    return !!t && (Object.prototype.hasOwnProperty.call(MASK_SETS, t) || (t >= '1' && t <= '4'));
+  }
+
+  // 掩码分词：
+  //   · 反斜杠转义下一个字符（\? 字面问号、\\ 字面反斜杠、\a 字面 a）
+  //   · 连续的 ???? 全部是裸占位符（类型交给 bareTypes 按从左到右依次选择）
+  //   · 单独的 ? 后跟类型字符（?d / ?l / ?h / ?1 …）时按显式类型解析
+  //   · 其余 ? （结尾、后面不是类型字符）是裸占位符
+  function maskTokens(mask) {
+    const cps = Array.from(String(mask == null ? '' : mask));
+    const tokens = [];
     for (let i = 0; i < cps.length; i++) {
       const ch = cps[i];
-      if (ch !== '?') { positions.push(compileCharSet([ch])); continue; }
-      if (i + 1 >= cps.length) return { ok: false, error: '掩码结尾多了一个 ?' };
-      const t = cps[++i];
-      let set = null;
-      if (t === '?') set = ['?'];
-      else if (MASK_SETS[t]) set = MASK_SETS[t];
-      else if (t >= '1' && t <= '4') {
-        const cs = cust[t];
-        if (cs == null || String(cs).length === 0) return { ok: false, error: '掩码符号 ?' + t + ' 未定义字符集' };
-        set = Array.from(String(cs));
+      if (ch === '\\') {
+        if (i + 1 < cps.length) {
+          i++;
+          tokens.push({ kind: 'lit', ch: cps[i], pos: i + 1 });
+        } else {
+          tokens.push({ kind: 'lit', ch: '\\', pos: i + 1 });
+        }
+        continue;
+      }
+      if (ch !== '?') { tokens.push({ kind: 'lit', ch, pos: i + 1 }); continue; }
+      let j = i;
+      while (j < cps.length && cps[j] === '?') j++;
+      const run = j - i;
+      if (run > 1) {
+        for (let k = 0; k < run; k++) tokens.push({ kind: 'bare', pos: i + k + 1 });
+        i = j - 1;
+        continue;
+      }
+      const t = cps[i + 1];
+      if (isMaskTypeChar(t)) {
+        tokens.push({ kind: 'typed', type: t, pos: i + 1 });
+        i++;
       } else {
-        return { ok: false, error: '未知掩码符号 ?' + t + '（可用 ?d ?l ?u ?s ?a ?1–?4 和 ??）' };
+        tokens.push({ kind: 'bare', pos: i + 1 });
+      }
+    }
+    return tokens;
+  }
+
+  function maskBareCount(mask) {
+    let n = 0;
+    for (const t of maskTokens(mask)) if (t.kind === 'bare') n++;
+    return n;
+  }
+
+  function parseMask(mask, custom, bareTypes) {
+    const s = String(mask == null ? '' : mask);
+    if (!s.length) return { ok: false, error: '掩码为空' };
+    const cust = custom && typeof custom === 'object' ? custom : {};
+    const bt = Array.isArray(bareTypes) ? bareTypes : [];
+    const positions = [];
+    let variable = 0, bareOrdinal = 0;
+    for (const tok of maskTokens(s)) {
+      let set = null;
+      if (tok.kind === 'lit') {
+        set = [tok.ch];
+      } else {
+        let type = tok.type;
+        const isBare = tok.kind === 'bare';
+        if (isBare) {
+          bareOrdinal++;
+          type = bt[bareOrdinal - 1];
+          if (type == null || type === '') type = 'd';
+        }
+        const at = '掩码第 ' + tok.pos + ' 个字符：';
+        const what = isBare ? ('占位符 #' + bareOrdinal + ' 选择了 ?' + type) : ('掩码符号 ?' + type);
+        if (type === 'lit' || type === '?') {
+          set = ['?'];
+        } else if (Object.prototype.hasOwnProperty.call(MASK_SETS, type)) {
+          set = MASK_SETS[type];
+        } else if (type >= '1' && type <= '4') {
+          const cs = cust[type];
+          if (cs == null || String(cs).length === 0) {
+            return { ok: false, error: at + what + '，未定义字符集（在上方 ?' + type + ' 输入框里填入字符）' };
+          }
+          set = Array.from(String(cs));
+        } else {
+          return { ok: false, error: at + what + ' 无效（可用 ?d ?l ?u ?s ?a ?h ?H ?1–?4 或 lit）' };
+        }
       }
       const compiled = compileCharSet(set);
       if (compiled.chars.length > 1) variable++;
       positions.push(compiled);
     }
-    if (!variable) return { ok: false, error: '掩码里没有可变位置（至少需要一个 ?d / ?l / ?1 之类）' };
+    if (!variable) {
+      return { ok: false, error: '掩码里没有可变位置（把占位符类型选成数字 / 小写 / 十六进制等，或至少放一个可变占位符）' };
+    }
     let count = 1;
     for (const p of positions) {
       count *= p.chars.length;
       if (!Number.isSafeInteger(count)) return { ok: false, error: '候选数超过可枚举上限，请缩小掩码范围' };
     }
-    return { ok: true, positions, count };
+    return { ok: true, positions, count, bareCount: bareOrdinal };
   }
 
   function compileBrute(spec) {
-    const chars = compileCharSet(Array.from(String(spec.charset || ''))).chars;
+    const cs = compileCharSet(Array.from(String(spec.charset || '')));
+    const chars = cs.chars;
     if (!chars.length) return { ok: false, error: '字符集为空：至少勾选一类字符或填写自定义字符集' };
     const minLen = Math.max(1, Math.floor(spec.minLen == null ? 1 : Number(spec.minLen)));
     const maxLen = Math.floor(spec.maxLen == null ? minLen : Number(spec.maxLen));
     if (!Number.isFinite(minLen) || !Number.isFinite(maxLen)) return { ok: false, error: '长度无效' };
     if (maxLen < minLen) return { ok: false, error: '最大长度不能小于最小长度' };
     if (maxLen > 32) return { ok: false, error: '最大长度上限是 32' };
-    const cs = compileCharSet(chars);
     const variants = [];
     let offset = 0, total = 0;
     for (let len = minLen; len <= maxLen; len++) {
@@ -325,10 +405,10 @@
       return { ok: true, kind: 'dict', count: words.length, words };
     }
     if (spec.kind === 'mask') {
-      const r = parseMask(spec.mask, spec.custom);
+      const r = parseMask(spec.mask, spec.custom, spec.bareTypes);
       if (!r.ok) return r;
       const variant = { positions: r.positions, sizes: r.positions.map(p => p.chars.length), count: r.count, offset: 0 };
-      return { ok: true, kind: 'mask', count: r.count, variants: [variant] };
+      return { ok: true, kind: 'mask', count: r.count, variants: [variant], bareCount: r.bareCount };
     }
     if (spec.kind === 'brute') {
       const r = compileBrute(spec);
@@ -338,7 +418,9 @@
     return { ok: false, error: '未知候选空间类型：' + spec.kind };
   }
 
-  // 在单个变体里从 localStart 起枚举 count 个候选；前缀密钥状态复用（每层 3 个 key）
+  // 在单个变体里从 localStart 起枚举 count 个候选；前缀密钥状态复用（每层 3 个 key）。
+  // 掩码/暴力几乎全是 ASCII：单字节字符集走快路径，直接在查表后写回状态；
+  // 含非 ASCII 字符（UTF-8 多字节）时走通用字节循环。两条路径共用同一套密钥递推。
   function crackVariant(variant, prepared, localStart, count) {
     const positions = variant.positions;
     const L = positions.length;
@@ -352,35 +434,51 @@
       rem = Math.floor(rem / s);
     }
     if (rem !== 0) return { found: null, checked: 0 };
-    const crcByte = MDZ.crc32Byte;
+    let ascii = true;
+    for (let d = 0; d < L; d++) {
+      if (!positions[d].ascii) { ascii = false; break; }
+    }
     const s0 = new Uint32Array(L + 1), s1 = new Uint32Array(L + 1), s2 = new Uint32Array(L + 1);
     s0[0] = 0x12345678; s1[0] = 0x23456789; s2[0] = 0x34567890;
-    for (let d = 0; d < L; d++) {
-      let k0 = s0[d], k1 = s1[d], k2 = s2[d];
-      const bytes = positions[d].bytes[digits[d]];
-      for (let j = 0; j < bytes.length; j++) {
-        const c = bytes[j];
-        k0 = crcByte(k0, c);
-        k1 = (Math.imul((k1 + (k0 & 0xFF)) >>> 0, 134775813) + 1) >>> 0;
-        k2 = crcByte(k2, k1 >>> 24);
+    if (ascii) {
+      for (let d = 0; d < L; d++) {
+        let k0 = s0[d], k1 = s1[d], k2 = s2[d];
+        const c = positions[d].codes[digits[d]];
+        k0 = CRC_T[(k0 ^ c) & 0xFF] ^ (k0 >>> 8);
+        k1 = Math.imul(k1 + (k0 & 0xFF), 134775813) + 1;
+        k2 = CRC_T[(k2 ^ (k1 >>> 24)) & 0xFF] ^ (k2 >>> 8);
+        s0[d + 1] = k0; s1[d + 1] = k1; s2[d + 1] = k2;
       }
-      s0[d + 1] = k0; s1[d + 1] = k1; s2[d + 1] = k2;
+    } else {
+      for (let d = 0; d < L; d++) {
+        let k0 = s0[d], k1 = s1[d], k2 = s2[d];
+        const bytes = positions[d].bytes[digits[d]];
+        for (let j = 0; j < bytes.length; j++) {
+          const c = bytes[j];
+          k0 = CRC_T[(k0 ^ c) & 0xFF] ^ (k0 >>> 8);
+          k1 = Math.imul(k1 + (k0 & 0xFF), 134775813) + 1;
+          k2 = CRC_T[(k2 ^ (k1 >>> 24)) & 0xFF] ^ (k2 >>> 8);
+        }
+        s0[d + 1] = k0; s1[d + 1] = k1; s2[d + 1] = k2;
+      }
     }
     const hdr = prepared.header;
     const want = prepared.checkByte;
     let checked = 0, found = null;
     for (let n = 0; n < count; n++) {
       let k0 = s0[L], k1 = s1[L], k2 = s2[L];
-      let last = -1;
-      for (let i = 0; i < ZIPCRYPT_HEADER; i++) {
+      let last = 0;
+      // 12 字节头：前 11 字节解密后还要继续推进密钥，最后 1 字节只比对
+      for (let i = 0; i < ZIPCRYPT_HEADER - 1; i++) {
         const temp = k2 | 2;
         const p = hdr[i] ^ ((Math.imul(temp, temp ^ 1) >>> 8) & 0xFF);
-        last = p;
-        if (i + 1 < ZIPCRYPT_HEADER) {
-          k0 = crcByte(k0, p);
-          k1 = (Math.imul((k1 + (k0 & 0xFF)) >>> 0, 134775813) + 1) >>> 0;
-          k2 = crcByte(k2, k1 >>> 24);
-        }
+        k0 = CRC_T[(k0 ^ p) & 0xFF] ^ (k0 >>> 8);
+        k1 = Math.imul(k1 + (k0 & 0xFF), 134775813) + 1;
+        k2 = CRC_T[(k2 ^ (k1 >>> 24)) & 0xFF] ^ (k2 >>> 8);
+      }
+      {
+        const temp = k2 | 2;
+        last = hdr[ZIPCRYPT_HEADER - 1] ^ ((Math.imul(temp, temp ^ 1) >>> 8) & 0xFF);
       }
       checked++;
       if (last === want) {
@@ -396,16 +494,27 @@
         d--;
       }
       if (d < 0) break;
-      for (let j = d; j < L; j++) {
-        let a0 = s0[j], a1 = s1[j], a2 = s2[j];
-        const bytes = positions[j].bytes[digits[j]];
-        for (let b = 0; b < bytes.length; b++) {
-          const c = bytes[b];
-          a0 = crcByte(a0, c);
-          a1 = (Math.imul((a1 + (a0 & 0xFF)) >>> 0, 134775813) + 1) >>> 0;
-          a2 = crcByte(a2, a1 >>> 24);
+      if (ascii) {
+        for (let j = d; j < L; j++) {
+          let a0 = s0[j], a1 = s1[j], a2 = s2[j];
+          const c = positions[j].codes[digits[j]];
+          a0 = CRC_T[(a0 ^ c) & 0xFF] ^ (a0 >>> 8);
+          a1 = Math.imul(a1 + (a0 & 0xFF), 134775813) + 1;
+          a2 = CRC_T[(a2 ^ (a1 >>> 24)) & 0xFF] ^ (a2 >>> 8);
+          s0[j + 1] = a0; s1[j + 1] = a1; s2[j + 1] = a2;
         }
-        s0[j + 1] = a0; s1[j + 1] = a1; s2[j + 1] = a2;
+      } else {
+        for (let j = d; j < L; j++) {
+          let a0 = s0[j], a1 = s1[j], a2 = s2[j];
+          const bytes = positions[j].bytes[digits[j]];
+          for (let b = 0; b < bytes.length; b++) {
+            const c = bytes[b];
+            a0 = CRC_T[(a0 ^ c) & 0xFF] ^ (a0 >>> 8);
+            a1 = Math.imul(a1 + (a0 & 0xFF), 134775813) + 1;
+            a2 = CRC_T[(a2 ^ (a1 >>> 24)) & 0xFF] ^ (a2 >>> 8);
+          }
+          s0[j + 1] = a0; s1[j + 1] = a1; s2[j + 1] = a2;
+        }
       }
     }
     return { found, checked };
@@ -523,6 +632,7 @@
 
   Object.assign(MDZ, {
     zipCryptCheck, zipCryptConfirm, zipCrackPrepare, zipCrackInspect, zipCrackCompileSpace, zipCrackRange,
-    zipCrackDecryptEntry, unlockZIP, zipPseudoInfo, repairPseudoZIP, parseWordlist, BUILTIN_WEAK_PASSWORDS
+    zipCrackDecryptEntry, unlockZIP, zipPseudoInfo, repairPseudoZIP, parseWordlist, maskBareCount,
+    BUILTIN_WEAK_PASSWORDS
   });
 })(typeof globalThis !== 'undefined' ? globalThis : this);

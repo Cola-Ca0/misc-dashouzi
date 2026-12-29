@@ -598,7 +598,7 @@
   }
 
   Object.assign(MDZ, {
-    crc32, crc32Byte, adler32, inflateRaw, inflateZlib, inflateGzip, inflateBzip2,
+    crc32, crc32Byte, crc32Table: CRC_TABLE, adler32, inflateRaw, inflateZlib, inflateGzip, inflateBzip2,
     isZlibHeader, isLzmaAlone, findStreamSignatures, crc32Brute
   });
 })(typeof globalThis !== 'undefined' ? globalThis : this);

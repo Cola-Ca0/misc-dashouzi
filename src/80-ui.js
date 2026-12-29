@@ -2680,6 +2680,9 @@
         const zsp = M.zipCrackCompileSpace({ kind: 'mask', mask: '?d?d?d?d' });
         const zr = M.zipCrackRange(zp, zsp, 0, zsp.count);
         check('ZIP 口令破解 ?d?d?d?d → 1234', zr.found === '1234' && zr.checked === 1235, JSON.stringify(zr));
+        const zhsp = M.zipCrackCompileSpace({ kind: 'mask', mask: '????', bareTypes: ['h', 'h', 'h', 'h'] });
+        const zhr = M.zipCrackRange(zp, zhsp, 0, zhsp.count);
+        check('ZIP 口令破解 ????（?h 类型）→ 1234', zhr.found === '1234' && zhr.checked === 4661, JSON.stringify(zhr));
         const zu = M.unlockZIP(zb, zr.found);
         check('ZIP 用口令解出条目', zu.ok && zu.okCount === 1 && (M.utf8(zu.entries[0].data) || '').indexOf('flag{zipcrypto_stored}') >= 0);
       }
@@ -4123,10 +4126,18 @@
     const bruteCustom = $('#crack-brute-custom'), bruteMin = $('#crack-brute-min'), bruteMax = $('#crack-brute-max'), bruteNote = $('#crack-brute-note');
     const maskInput = $('#crack-mask-input'), maskNote = $('#crack-mask-note');
     const maskCustom = [$('#crack-mask-c1'), $('#crack-mask-c2'), $('#crack-mask-c3'), $('#crack-mask-c4')];
+    const maskTypesBar = $('#crack-mask-types'), maskTypeAll = $('#crack-mask-type-all');
+    const maskTypeList = $('#crack-mask-type-list'), maskTypesNote = $('#crack-mask-types-note');
+    const MASK_TYPE_OPTIONS = [
+      ['d', '数字 0–9'], ['l', '小写 a–z'], ['u', '大写 A–Z'], ['s', '符号（不含空格）'],
+      ['a', '可打印 ASCII（含空格）'], ['h', '小写十六进制 0–9a–f'], ['H', '大写十六进制 0–9A–F'],
+      ['1', '自定义 ?1'], ['2', '自定义 ?2'], ['3', '自定义 ?3'], ['4', '自定义 ?4'], ['lit', '字面 ?（固定）']
+    ];
     const useCurrentBtn = $('#crack-use-current'), pickBtn = $('#crack-pick'), zipFile = $('#crack-file');
 
     let zipBytes = null, zipName = '', zipInspect = null, zipTarget = -1;
     let activeMode = 'dict';
+    let maskBareTypes = [];          // 裸占位符（?）的类型，按从左到右对应
     let dictCache = null;           // {label, words, truncated}：文件 / companion 载入的大词表（不塞进 textarea）
     let job = null, lastPassword = '', decrypted = null, lastSpeed = 0;
     let crackBlobUrl;               // undefined = 未尝试；null = 不可用
@@ -4164,6 +4175,7 @@
         modeBtns[k].setAttribute('aria-pressed', String(k === mode));
         modeViews[k].hidden = k !== mode;
       }
+      if (mode === 'mask') syncMaskTypeSelectors();
       updateEstimate();
     }
     function bruteSpec() {
@@ -4179,7 +4191,7 @@
     function maskSpec() {
       const custom = {};
       maskCustom.forEach((el, i) => { if (el.value) custom[String(i + 1)] = el.value; });
-      return { kind: 'mask', mask: maskInput.value, custom };
+      return { kind: 'mask', mask: maskInput.value, custom, bareTypes: maskBareTypes.slice() };
     }
     function estimateText(count) {
       let s = '候选总数 ' + fmtCount(count);
@@ -4187,16 +4199,100 @@
       if (count >= 1e11) s += '（候选数很大，可能需要很久）';
       return s;
     }
+    function maskCharsetText() {
+      const parts = [];
+      maskCustom.forEach((el, i) => {
+        const v = el.value;
+        if (!v) return;
+        const raw = Array.from(v).length, uniq = new Set(Array.from(v)).size;
+        parts.push('?' + (i + 1) + '=' + uniq + ' 字符' + (uniq < raw ? '（已去重 ' + raw + '→' + uniq + '）' : ''));
+      });
+      return parts.length ? '自定义 ' + parts.join(' · ') : '';
+    }
+    function maskEdgeText(space, last) {
+      const pos = (space.variants && space.variants[0] && space.variants[0].positions) || [];
+      if (!pos.length || pos.length > 24) return '';
+      let edge = '';
+      for (const p of pos) {
+        if (!p.chars.length) return '';
+        edge += last ? p.chars[p.chars.length - 1] : p.chars[0];
+      }
+      let t = JSON.stringify(edge);
+      if (t.length > 90) t = t.slice(0, 86) + '…"';
+      return t;
+    }
+    function fillMaskTypeOptions(sel, blank) {
+      if (!sel) return;
+      sel.innerHTML = '';
+      if (blank) {
+        const o = document.createElement('option');
+        o.value = ''; o.textContent = '（逐个选择）';
+        sel.appendChild(o);
+      }
+      for (const [value, label] of MASK_TYPE_OPTIONS) {
+        const o = document.createElement('option');
+        o.value = value; o.textContent = label;
+        sel.appendChild(o);
+      }
+    }
+    fillMaskTypeOptions(maskTypeAll, true);
+    // 每个裸 ? 生成一个类型下拉；maskBareTypes 按 ? 在掩码里的顺序保存选择
+    function syncMaskTypeSelectors() {
+      const n = M.maskBareCount(maskInput.value);
+      if (maskBareTypes.length > n) maskBareTypes.length = n;
+      while (maskBareTypes.length < n) maskBareTypes.push('d');
+      if (maskTypesBar) maskTypesBar.hidden = n === 0;
+      if (maskTypeList) maskTypeList.hidden = n === 0;
+      if (maskTypesNote) maskTypesNote.textContent = n ? ('共 ' + n + ' 个 ?') : '';
+      if (!maskTypeList) return;
+      maskTypeList.innerHTML = '';
+      for (let i = 0; i < n; i++) {
+        const lab = document.createElement('label');
+        const tag = document.createElement('span');
+        tag.className = 'cp-note';
+        tag.textContent = '#' + (i + 1);
+        const sel = document.createElement('select');
+        sel.setAttribute('data-mask-type', String(i));
+        sel.setAttribute('aria-label', '第 ' + (i + 1) + ' 个 ? 的类型');
+        for (const [value, label] of MASK_TYPE_OPTIONS) {
+          const opt = document.createElement('option');
+          opt.value = value; opt.textContent = label;
+          sel.appendChild(opt);
+        }
+        sel.value = maskBareTypes[i] || 'd';
+        sel.addEventListener('change', () => { maskBareTypes[i] = sel.value; updateEstimate(); });
+        lab.appendChild(tag); lab.appendChild(sel);
+        maskTypeList.appendChild(lab);
+      }
+      if (maskTypeAll) maskTypeAll.value = '';
+    }
+    if (maskTypeAll) {
+      maskTypeAll.addEventListener('change', () => {
+        const v = maskTypeAll.value;
+        if (!v) return;
+        for (let i = 0; i < maskBareTypes.length; i++) maskBareTypes[i] = v;
+        syncMaskTypeSelectors();
+        updateEstimate();
+      });
+    }
     function updateEstimate() {
       if (activeMode === 'brute') {
         const sp = M.zipCrackCompileSpace(bruteSpec());
         if (!sp.ok) setNote(bruteNote, sp.error || '参数无效', true);
         else setNote(bruteNote, estimateText(sp.count));
       } else if (activeMode === 'mask') {
-        if (!maskInput.value) { setNote(maskNote, '输入掩码后这里显示候选总数（例：?d?d?d?d 表示 4 位数字）'); return; }
+        if (!maskInput.value) { setNote(maskNote, '输入掩码后这里显示候选总数与首尾候选（例：???? = 4 个占位符，在下方逐个选类型）'); return; }
         const sp = M.zipCrackCompileSpace(maskSpec());
-        if (!sp.ok) setNote(maskNote, sp.error || '掩码无效', true);
-        else setNote(maskNote, estimateText(sp.count));
+        if (!sp.ok) { setNote(maskNote, sp.error || '掩码无效', true); return; }
+        const pos = sp.variants[0].positions;
+        const parts = ['长度 ' + pos.length, '可变位 ' + pos.filter(p => p.chars.length > 1).length];
+        if (sp.bareCount) parts.push('占位符 ' + sp.bareCount);
+        parts.push(estimateText(sp.count));
+        const first = maskEdgeText(sp, false), last = maskEdgeText(sp, true);
+        if (first && last) parts.push('范围 ' + first + ' → ' + last);
+        const csText = maskCharsetText();
+        if (csText) parts.push(csText);
+        setNote(maskNote, parts.join(' · '));
       }
     }
     modeBtns.dict.addEventListener('click', () => showMode('dict'));
@@ -4204,7 +4300,7 @@
     modeBtns.mask.addEventListener('click', () => showMode('mask'));
     [cs.digits, cs.lower, cs.upper, cs.symbols, cs.space].forEach(el => el.addEventListener('change', updateEstimate));
     [bruteCustom, bruteMin, bruteMax].forEach(el => el.addEventListener('input', updateEstimate));
-    maskInput.addEventListener('input', updateEstimate);
+    maskInput.addEventListener('input', () => { syncMaskTypeSelectors(); updateEstimate(); });
     maskCustom.forEach(el => el.addEventListener('input', updateEstimate));
     showMode('dict');
 

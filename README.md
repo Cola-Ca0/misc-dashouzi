@@ -1,4 +1,4 @@
-# misc-dashouzi · misc大手子 v1.7.0
+# misc-dashouzi · misc大手子 v1.7.1
 
 **English** · [中文](README.zh-CN.md)
 
@@ -69,7 +69,7 @@ One rule runs through all six: **declared quantity ≠ actual quantity**.
 **Archive password recovery** — the "压缩包破解" (archive cracker) tab: pure in-browser **ZipCrypto** (traditional PKWARE ZIP encryption) recovery with three attack types:
 - **Dictionary** — paste / upload `.txt/.dic` (≤64 MB, up to 1,000,000 lines), a built-in weak-password list (~190 entries), "collect clues from the analysis" (EXIF XP tags, ZIP comments, filenames, EXIF values, short strings, quoted words in titles), or a local ARCHPR dictionary read at runtime through the companion (`pinyin_all`, `keyboard_all`, `digit_and_letter_top1000`, `StrongPassword`, `english.dic`, `dict.txt` — first N lines only, default 600,000, never the whole 140 MB file)
 - **Brute force** — digits / lowercase / uppercase / symbols / space / custom charset, min–max length (1–32)
-- **Mask** — `?d` digit, `?l` lowercase, `?u` uppercase, `?s` symbols (no space), `?a` all printable ASCII (with space), `?1–?4` custom charsets, `??` literal `?`; anything else is literal (non-ASCII encoded as UTF-8)
+- **Mask** — `?` is a placeholder: typing `????` creates four placeholders and the editor shows one type selector per placeholder (digit, lowercase, uppercase, symbols, printable ASCII, lowercase/uppercase hex, custom `?1–?4`, or a literal `?`), plus an "apply to all" selector. Explicit `?d` / `?l` / `?u` / `?s` / `?a` / `?h` / `?H` / `?1–?4` shorthands still work for an isolated `?`; a run of `?` is always all placeholders. `\?` is a literal `?`, `\\` a literal backslash, and a backslash escapes the following character; anything else is literal (non-ASCII encoded as UTF-8). The editor shows candidate count, first/last candidate range, charset size / dedup hints and position-aware errors
 - Multi-worker pool (default CPU count, up to 16, auto single-thread for entries >16 MB), live progress / rate / ETA, stop at any time; falls back to time-sliced main-thread work when Workers are unavailable. A check-byte hit is always confirmed by full decryption + decompression + CRC, so the 1/256 false-positive rate never surfaces a wrong password
 - On a hit: "decrypt and extract with this password" → entries can be downloaded, analyzed directly, or downloaded and analyzed; encrypted-ZIP findings in the analyzer get a one-click "去爆破" button
 - **Pseudo-encryption** detection and one-click repair (local header / central directory flag mismatch, or data that decrypts as plaintext): clears bit 0 and re-analyzes
@@ -155,7 +155,7 @@ The Solver tab's "Run compute" uses two internal companion 0.10.0 actions (not l
 ```bash
 python build.py            # inline src/ into the single HTML, regenerate fixtures
 python build.py --no-bg    # release build without the wallpaper image
-node tests/run.js          # 767 checks
+node tests/run.js          # 775 checks
 node tests/cdp-smoke.js    # Edge CDP smoke (needs Edge)
 ```
 
@@ -193,6 +193,7 @@ src/80-ui.js        UI, viewer, node editor, self-test
 
 | Version | Date | Highlights |
 |---|---|---|
+| 1.7.1 | 2026-12-29 | ZIP mask attack polish: `?` placeholders with per-position type selectors (including `?h` / `?H` hex, custom `?1–?4`, literal `?`) for `????`-style masks, plus an "apply to all" selector, candidate range preview, charset dedup hints and position-aware errors; faster ZipCrypto key schedule (inline CRC table + ASCII fast path) |
 | **1.7.0** | 2026-12-25 | Solver workbench tab: one-click flag hunt + auto decode + auto decrypt (XOR, classical, OpenSSL enc Salted__ legacy/new); run compute (JS Worker snippets, companion 0.10.0 local Python snippets and challenge files, BigInt expression / hash calculator); static checker-loop inversion; modified-UPX (renamed magic / sections like HZN) auto-repair + unpack; unpack export for IDA (current-file download, highlighted "导出脱壳文件（给 IDA）" after unpack) |
 | 1.6.0 | 2026-12-25 | Reverse-engineering tab: PE / ELF / Mach-O structure parsing (sections, entry, imports/exports, entropy, overlay, strings, packer/compiler fingerprints), x86/x64 subset disassembler with string/IAT/export annotations and xref scan, UPX detection + one-click unpack via companion 0.9.0 calling local `upx.exe` (auto re-load + OEP + analyzer hand-off) |
 | 1.5.0 | 2026-12-23 | Archive cracker tab: in-browser ZipCrypto dictionary / brute-force / mask recovery (multi-worker, progress + ETA + stop, main-thread fallback); four dictionary sources incl. local ARCHPR dictionaries via companion 0.8.0; decrypt-and-extract and re-analyze; pseudo-encryption repair; "去爆破" entry in encrypted-ZIP findings |
