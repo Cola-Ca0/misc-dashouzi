@@ -155,7 +155,7 @@ The Solver tab's "Run compute" uses two internal companion 0.10.0 actions (not l
 ```bash
 python build.py            # inline src/ into the single HTML, regenerate fixtures
 python build.py --no-bg    # release build without the wallpaper image
-node tests/run.js          # 775 checks
+node tests/run.js          # 787 checks
 node tests/cdp-smoke.js    # Edge CDP smoke (needs Edge)
 ```
 
